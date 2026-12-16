@@ -1,8 +1,29 @@
 <template>
   <div v-if="!state.booted" class="page-loading">正在加载 Lyb Analytics…</div>
   <router-view v-else-if="route.meta.public" />
-  <div v-else class="shell">
-    <aside class="sidebar">
+  <div v-else class="shell" :class="{ 'nav-open': navOpen }">
+    <header class="mobile-topbar">
+      <button class="icon-btn" aria-label="打开导航菜单" @click="navOpen = true">
+        <Icon name="menu" :size="20" />
+      </button>
+      <router-link to="/" class="mobile-brand">
+        <span class="brand-mark"><Icon name="logo" :size="17" :stroke="2.2" /></span>
+        <span>Lyb Analytics</span>
+      </router-link>
+      <span class="spacer"></span>
+      <button class="icon-btn" :aria-label="isDark ? '切换到浅色' : '切换到深色'" @click="toggle">
+        <Icon :name="isDark ? 'sun' : 'moon'" :size="18" />
+      </button>
+    </header>
+
+    <div v-if="navOpen" class="nav-overlay" @click="navOpen = false"></div>
+    <aside class="sidebar" :class="{ open: navOpen }">
+      <div class="drawer-head">
+        <span class="drawer-title">导航</span>
+        <button class="icon-btn" aria-label="关闭导航菜单" @click="navOpen = false">
+          <Icon name="x" :size="18" />
+        </button>
+      </div>
       <router-link to="/" class="brand">
         <span class="brand-mark"><Icon name="logo" :size="20" :stroke="2.2" /></span>
         <span class="brand-text">
@@ -62,7 +83,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from './theme'
 import Icon from './components/Icon.vue'
@@ -73,6 +94,9 @@ const router = useRouter()
 const { theme, setTheme, toggleTheme, isDark } = useTheme()
 
 const initials = computed(() => (state.user?.username || 'A').slice(0, 1).toUpperCase())
+const navOpen = ref(false)
+
+watch(() => route.fullPath, () => { navOpen.value = false })
 
 function toggle() {
   toggleTheme()

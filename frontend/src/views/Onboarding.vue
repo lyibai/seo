@@ -39,7 +39,7 @@
           <div class="form-grid">
             <MSelect v-model="selectedId" :options="siteOptions" label="选择站点" />
             <div v-if="selectedSite">
-              <div class="code-block wrap" style="padding-right: 52px">
+              <div class="code-block wrap has-copy">
                 <span>{{ code }}</span>
                 <div class="code-actions"><MButton size="small" label="复制代码" @click="copyCode" /></div>
               </div>

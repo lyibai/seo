@@ -11,24 +11,28 @@
           {{ currentSite ? '单站点流量分析' : '全部站点汇总流量分析' }} · 数据只统计真人访问（机器人单独标记，不计入默认指标）
         </div>
       </div>
-      <div class="head-actions">
-        <span v-if="stats" class="live-pill" title="最近 5 分钟内的活跃访客">
-          <span class="live-dot"></span> 在线 <b>{{ stats.realtime.active_5m }}</b>
-        </span>
-        <div style="width: 148px">
-          <MSelect :model-value="siteId" :options="siteOptions" @update:model-value="onSiteSelect" fluid />
+      <div class="head-actions dash-actions">
+        <div class="dash-quick">
+          <span v-if="stats" class="live-pill" title="最近 5 分钟内的活跃访客">
+            <span class="live-dot"></span> 在线 <b>{{ stats.realtime.active_5m }}</b>
+          </span>
+          <button class="icon-btn" title="刷新数据" @click="load(false)">
+            <Icon name="refresh" :size="16" />
+          </button>
         </div>
-        <div style="width: 108px">
-          <MSelect :model-value="preset" :options="presetOptions" @update:model-value="onPreset" fluid />
+        <div class="dash-filters">
+          <div style="width: 148px">
+            <MSelect :model-value="siteId" :options="siteOptions" @update:model-value="onSiteSelect" fluid />
+          </div>
+          <div style="width: 108px">
+            <MSelect :model-value="preset" :options="presetOptions" @update:model-value="onPreset" fluid />
+          </div>
+          <template v-if="preset === 'custom'">
+            <input v-model="customFrom" type="date" class="date-input" :max="customTo || undefined" />
+            <span class="muted filter-sep">至</span>
+            <input v-model="customTo" type="date" class="date-input" :min="customFrom || undefined" :max="todayStr" />
+          </template>
         </div>
-        <template v-if="preset === 'custom'">
-          <input v-model="customFrom" type="date" class="date-input" :max="customTo || undefined" />
-          <span class="muted">至</span>
-          <input v-model="customTo" type="date" class="date-input" :min="customFrom || undefined" :max="todayStr" />
-        </template>
-        <button class="icon-btn" title="刷新数据" @click="load(false)">
-          <Icon name="refresh" :size="16" />
-        </button>
       </div>
     </div>
 
@@ -144,7 +148,7 @@
         <div class="col-6">
           <DataCard title="热门页面" subtitle="点击页面路径可下钻筛选" flush>
             <div class="table-wrap">
-              <table v-if="stats.pages.length" class="data">
+              <table v-if="stats.pages.length" class="data table-cards">
                 <thead>
                   <tr>
                     <th>页面</th>
@@ -156,16 +160,16 @@
                 </thead>
                 <tbody>
                   <tr v-for="p in stats.pages.slice(0, 10)" :key="(p.site_id || '') + p.path">
-                    <td>
+                    <td class="cell-main" data-label="页面">
                       <div class="path-cell">
                         <span class="path-main" :title="p.path">{{ p.path }}</span>
                         <div class="bar-track" style="width: 120px"><div class="bar-fill" :style="{ width: Math.max(2, p.share) + '%' }"></div></div>
                       </div>
                     </td>
-                    <td v-if="!currentSite" class="text-sm muted">{{ p.site_name }}</td>
-                    <td class="num">{{ fmtNum(p.pv) }}</td>
-                    <td class="num">{{ fmtNum(p.uv) }}</td>
-                    <td class="num">{{ fmtDuration(p.avg_duration) }}</td>
+                    <td v-if="!currentSite" class="text-sm muted" data-label="站点">{{ p.site_name }}</td>
+                    <td class="num" data-label="浏览量">{{ fmtNum(p.pv) }}</td>
+                    <td class="num" data-label="访客">{{ fmtNum(p.uv) }}</td>
+                    <td class="num" data-label="平均停留">{{ fmtDuration(p.avg_duration) }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -229,17 +233,17 @@
               </button>
             </template>
             <div class="table-wrap">
-              <table v-if="stats.top_ips.length" class="data">
+              <table v-if="stats.top_ips.length" class="data table-cards">
                 <thead>
                   <tr><th>IP 地址</th><th>归属地</th><th class="num">浏览量</th><th class="num">访客</th><th class="num">最近访问</th></tr>
                 </thead>
                 <tbody>
                   <tr v-for="ip in stats.top_ips" :key="ip.ip">
-                    <td class="mono">{{ showFullIp ? ip.ip : ip.ip_masked }}</td>
-                    <td>{{ countryName(ip.country) }}<span v-if="ip.city" class="muted"> · {{ ip.city }}</span></td>
-                    <td class="num">{{ fmtNum(ip.pv) }}</td>
-                    <td class="num">{{ fmtNum(ip.uv) }}</td>
-                    <td class="num text-sm muted">{{ relativeTime(ip.last_ts) }}</td>
+                    <td class="mono cell-main" data-label="IP 地址">{{ showFullIp ? ip.ip : ip.ip_masked }}</td>
+                    <td data-label="归属地">{{ countryName(ip.country) }}<span v-if="ip.city" class="muted"> · {{ ip.city }}</span></td>
+                    <td class="num" data-label="浏览量">{{ fmtNum(ip.pv) }}</td>
+                    <td class="num" data-label="访客">{{ fmtNum(ip.uv) }}</td>
+                    <td class="num text-sm muted" data-label="最近访问">{{ relativeTime(ip.last_ts) }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -250,24 +254,24 @@
         <div class="col-6">
           <DataCard title="UTM 来源 / 活动" subtitle="utm_source / utm_medium / utm_campaign" flush>
             <div class="table-wrap">
-              <table v-if="stats.campaigns.length || stats.sources.length" class="data">
+              <table v-if="stats.campaigns.length || stats.sources.length" class="data table-cards">
                 <thead>
                   <tr><th>来源</th><th>媒介</th><th>活动</th><th class="num">浏览量</th><th class="num">访客</th></tr>
                 </thead>
                 <tbody>
                   <tr v-for="(c, i) in stats.campaigns.slice(0, 8)" :key="'c' + i">
-                    <td>{{ c.source }}</td>
-                    <td><span class="tag">{{ c.medium }}</span></td>
-                    <td>{{ c.campaign }}</td>
-                    <td class="num">{{ fmtNum(c.pv) }}</td>
-                    <td class="num">{{ fmtNum(c.uv) }}</td>
+                    <td class="cell-main" data-label="来源">{{ c.source }}</td>
+                    <td data-label="媒介"><span class="tag">{{ c.medium }}</span></td>
+                    <td data-label="活动">{{ c.campaign }}</td>
+                    <td class="num" data-label="浏览量">{{ fmtNum(c.pv) }}</td>
+                    <td class="num" data-label="访客">{{ fmtNum(c.uv) }}</td>
                   </tr>
                   <tr v-for="(s, i) in (stats.campaigns.length ? [] : stats.sources.slice(0, 8))" :key="'s' + i">
-                    <td>{{ s.source }}</td>
-                    <td><span class="tag">{{ s.medium }}</span></td>
-                    <td class="muted">—</td>
-                    <td class="num">{{ fmtNum(s.pv) }}</td>
-                    <td class="num">{{ fmtNum(s.uv) }}</td>
+                    <td class="cell-main" data-label="来源">{{ s.source }}</td>
+                    <td data-label="媒介"><span class="tag">{{ s.medium }}</span></td>
+                    <td class="muted" data-label="活动">—</td>
+                    <td class="num" data-label="浏览量">{{ fmtNum(s.pv) }}</td>
+                    <td class="num" data-label="访客">{{ fmtNum(s.uv) }}</td>
                   </tr>
                 </tbody>
               </table>

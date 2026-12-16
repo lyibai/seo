@@ -171,9 +171,9 @@
             @keydown.enter.exact.prevent="send()"
             @input="autoGrow"
           ></textarea>
-          <MButton type="primary" :loading="loading" :disabled="(!draft.trim() && !files.length) || loading" label="发送" @click="send()" />
+          <MButton class="chat-send" type="primary" :loading="loading" :disabled="(!draft.trim() && !files.length) || loading" label="发送" @click="send()" />
         </div>
-        <div class="text-sm muted">
+        <div class="text-sm muted chat-hint">
           Enter 发送，Shift + Enter 换行；支持拖拽文件上传。
           {{ mode === 'agent' ? 'Agent 可查询数据并提议站点操作，修改类操作必须经你确认后才会执行。' : '对话模式不会调用任何工具。' }}
         </div>
@@ -251,10 +251,8 @@ const suggestions = computed(() => {
 })
 
 const placeholder = computed(() => {
-  if (mode.value === 'chat') return '例如：解释一下跳出率和会话平均停留时长的区别'
-  return site.value === 'all'
-    ? '例如：最近 7 天哪个站点流量最高？也可以上传 CSV/Excel 让 AI 分析'
-    : '例如：这个站点本周热门页面是什么？帮我新建一个站点 example.com'
+  if (mode.value === 'chat') return '输入问题…'
+  return '输入问题，或上传文件…'
 })
 
 function onSiteChange() {

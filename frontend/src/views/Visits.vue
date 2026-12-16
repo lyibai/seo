@@ -11,28 +11,28 @@
       </div>
     </div>
 
-    <div class="card" style="padding: 14px 16px; margin-bottom: 14px">
-      <div class="filter-bar">
+    <div class="card filter-card">
+      <div class="filter-bar visit-filters">
         <div style="width: 160px"><MSelect :model-value="siteId" :options="siteOptions" @update:model-value="onSite" fluid /></div>
         <div style="width: 112px"><MSelect v-model="preset" :options="presetOptions" fluid /></div>
         <template v-if="preset === 'custom'">
           <input v-model="customFrom" type="date" class="date-input" />
-          <span class="muted">至</span>
+          <span class="muted filter-sep">至</span>
           <input v-model="customTo" type="date" class="date-input" :max="todayStr" />
         </template>
         <div style="width: 118px">
           <MSelect v-model="bot" :options="botOptions" fluid />
         </div>
-        <div style="flex: 1; min-width: 180px">
+        <div class="filter-search" style="flex: 1; min-width: 180px">
           <MInput v-model="q" placeholder="搜索路径 / IP / 来源 / 浏览器…" clearable fluid @keyup.enter="search" />
         </div>
-        <MButton type="primary" label="查询" @click="search" />
+        <MButton class="filter-query" type="primary" label="查询" @click="search" />
       </div>
     </div>
 
     <div class="card">
       <div class="table-wrap">
-        <table v-if="items.length" class="data">
+        <table v-if="items.length" class="data table-cards">
           <thead>
             <tr>
               <th>时间</th>
@@ -48,31 +48,31 @@
           </thead>
           <tbody>
             <tr v-for="(r, i) in items" :key="i">
-              <td class="text-sm mono" style="white-space: nowrap">{{ fmtDateTime(r.ts, true) }}</td>
-              <td v-if="siteId === 'all'" class="text-sm">{{ r.site_name }}</td>
-              <td class="mono" style="white-space: nowrap">
+              <td class="text-sm mono" style="white-space: nowrap" data-label="时间">{{ fmtDateTime(r.ts, true) }}</td>
+              <td v-if="siteId === 'all'" class="text-sm" data-label="站点">{{ r.site_name }}</td>
+              <td class="mono" style="white-space: nowrap" data-label="访客 IP">
                 {{ showFullIp ? r.ip : r.ip_masked }}
               </td>
-              <td>
+              <td class="cell-main" data-label="页面">
                 <div class="path-cell" style="max-width: 300px">
                   <span class="path-main" :title="r.path">{{ r.path }}</span>
                   <span v-if="r.title" class="path-sub" :title="r.title">{{ r.title }}</span>
                 </div>
               </td>
-              <td class="text-sm">
+              <td class="text-sm" data-label="来源">
                 <span class="tag">{{ channelLabel(r.channel) }}</span>
-                <div v-if="r.ref_host" class="muted" style="font-size: 11px; margin-top: 2px">{{ r.ref_host }}</div>
+                <span v-if="r.ref_host" class="muted" style="font-size: 11px; margin-top: 2px">{{ r.ref_host }}</span>
               </td>
-              <td class="text-sm" style="white-space: nowrap">{{ r.country ? `${flagEmoji(r.country)} ${countryName(r.country)}` : '—' }}<span v-if="r.city" class="muted"> · {{ r.city }}</span></td>
-              <td class="text-sm">{{ deviceLabel(r.device) }} · {{ r.os }} · {{ r.browser }}</td>
-              <td>
+              <td class="text-sm" style="white-space: nowrap" data-label="地区">{{ r.country ? `${flagEmoji(r.country)} ${countryName(r.country)}` : '—' }}<span v-if="r.city" class="muted"> · {{ r.city }}</span></td>
+              <td class="text-sm" data-label="设备">{{ deviceLabel(r.device) }} · {{ r.os }} · {{ r.browser }}</td>
+              <td data-label="标记" :class="{ 'cell-empty': !r.is_new && !r.is_bot && !r.utm_source }">
                 <div class="flex gap-8 wrap">
                   <span v-if="r.is_new" class="tag green">新访客</span>
                   <span v-if="r.is_bot" class="tag red">机器人</span>
                   <span v-if="r.utm_source" class="tag blue">{{ r.utm_source }}</span>
                 </div>
               </td>
-              <td class="num text-sm">{{ r.duration_ms ? fmtDuration(r.duration_ms / 1000) : '—' }}</td>
+              <td class="num text-sm" data-label="停留">{{ r.duration_ms ? fmtDuration(r.duration_ms / 1000) : '—' }}</td>
             </tr>
           </tbody>
         </table>

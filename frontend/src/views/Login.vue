@@ -22,6 +22,15 @@
     </section>
 
     <section class="login-form-wrap">
+      <div class="login-mobile-brand">
+        <span class="brand-mark" style="width: 38px; height: 38px; border-radius: 11px">
+          <Icon name="logo" :size="22" :stroke="2.2" />
+        </span>
+        <div>
+          <b>Lyb Analytics</b>
+          <span>多站点流量分析 · seo.lyb-world.com</span>
+        </div>
+      </div>
       <form class="login-form" @submit.prevent="submit">
         <h2>登录控制台</h2>
         <div class="sub">{{ step === 'mfa' ? '请输入身份验证器中的 6 位动态码' : '使用管理员账号查看站点流量分析' }}</div>
