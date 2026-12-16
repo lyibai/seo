@@ -2,9 +2,13 @@
 
 Run: python3 -m unittest discover -s backend/tests -v
 """
+import base64
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -23,6 +27,7 @@ import collector  # noqa: E402
 import db  # noqa: E402
 import stats as stats_module  # noqa: E402
 import ua as ua_module  # noqa: E402
+import webauthn  # noqa: E402
 
 CHROME_MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -476,3 +481,246 @@ class AuthAndAiTests(unittest.TestCase):
         self.assertEqual(st, 200)
         st, d = self.request("GET", "/api/sites", opener=op2)
         self.assertEqual(st, 200)
+
+
+def _cbor_head(major, val):
+    if val < 24:
+        return bytes([(major << 5) | val])
+    if val < 256:
+        return bytes([(major << 5) | 24, val])
+    if val < 65536:
+        return bytes([(major << 5) | 25]) + struct.pack(">H", val)
+    return bytes([(major << 5) | 26]) + struct.pack(">I", val)
+
+
+def _cbor(val):
+    if isinstance(val, bool):
+        return b"\xf5" if val else b"\xf4"
+    if isinstance(val, int):
+        if val >= 0:
+            return _cbor_head(0, val)
+        return _cbor_head(1, -1 - val)
+    if isinstance(val, bytes):
+        return _cbor_head(2, len(val)) + val
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        return _cbor_head(3, len(raw)) + raw
+    if isinstance(val, list):
+        return _cbor_head(4, len(val)) + b"".join(_cbor(x) for x in val)
+    if isinstance(val, dict):
+        return _cbor_head(5, len(val)) + b"".join(_cbor(k) + _cbor(v) for k, v in val.items())
+    raise TypeError(type(val))
+
+
+def _der_sig(r, s):
+    def enc_int(n):
+        raw = n.to_bytes((n.bit_length() + 8) // 8, "big")
+        return b"\x02" + bytes([len(raw)]) + raw
+    body = enc_int(r) + enc_int(s)
+    return b"\x30" + bytes([len(body)]) + body
+
+
+def _b64u(raw):
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+class FakeAuthenticator:
+    """Minimal ES256 (P-256) software authenticator for WebAuthn flow tests."""
+
+    def __init__(self, cred_id=b"test-passkey-credential-01"):
+        self.d = 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF
+        self.cred_id = cred_id
+        self.counter = 0
+        self.origin = ""
+        self.rp_id = ""
+
+    def cose_key(self):
+        point = webauthn._p256_mul(self.d, webauthn.P256_G)
+        x = point[0].to_bytes(32, "big")
+        y = point[1].to_bytes(32, "big")
+        return _cbor({1: 2, 3: -7, -1: 1, -2: x, -3: y})
+
+    def sign(self, message):
+        z = int.from_bytes(hashlib.sha256(message).digest(), "big")
+        k = secrets.randbelow(webauthn.P256_N - 1) + 1
+        point = webauthn._p256_mul(k, webauthn.P256_G)
+        r = point[0] % webauthn.P256_N
+        s = (pow(k, -1, webauthn.P256_N) * (z + r * self.d)) % webauthn.P256_N
+        return _der_sig(r, s)
+
+    def registration(self, challenge, origin, rp_id):
+        self.origin, self.rp_id = origin, rp_id
+        client_data = json.dumps({
+            "type": "webauthn.create", "challenge": challenge,
+            "origin": origin, "crossOrigin": False,
+        }).encode("utf-8")
+        cose = self.cose_key()
+        auth_data = (hashlib.sha256(rp_id.encode()).digest() + bytes([0x41]) + struct.pack(">I", 0)
+                     + b"\x00" * 16 + struct.pack(">H", len(self.cred_id)) + self.cred_id + cose)
+        att = _cbor({"fmt": "none", "attStmt": {}, "authData": auth_data})
+        return {
+            "id": _b64u(self.cred_id),
+            "rawId": _b64u(self.cred_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": _b64u(client_data),
+                "attestationObject": _b64u(att),
+                "transports": ["internal"],
+            },
+        }
+
+    def assertion(self, challenge, origin, rp_id, counter=None):
+        self.counter = (self.counter + 1) if counter is None else counter
+        client_data = json.dumps({
+            "type": "webauthn.get", "challenge": challenge,
+            "origin": origin, "crossOrigin": False,
+        }).encode("utf-8")
+        auth_data = hashlib.sha256(rp_id.encode()).digest() + bytes([0x05]) + struct.pack(">I", self.counter)
+        message = auth_data + hashlib.sha256(client_data).digest()
+        return {
+            "id": _b64u(self.cred_id),
+            "rawId": _b64u(self.cred_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": _b64u(client_data),
+                "authenticatorData": _b64u(auth_data),
+                "signature": _b64u(self.sign(message)),
+                "userHandle": None,
+            },
+        }
+
+
+class PasskeyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["SEO_ALLOW_ANY_ORIGIN"] = "0"
+        os.environ["SEO_SECRET"] = "test-secret-3"
+        os.environ["SEO_QUIET"] = "1"
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test3.db")
+        db.init_db(cls.db_path)
+        conn = db.connect(cls.db_path)
+        auth.ensure_admin(conn, "admin", "AdminPass123")
+        conn.close()
+        cls.httpd = app_module.AnalyticsServer(("127.0.0.1", 0), app_module.Handler, cls.db_path)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(CookieJar())
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def request(self, method, path, data=None, opener=None, headers=None):
+        hdrs = dict(headers or {})
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method=method)
+        try:
+            with (opener or self.opener).open(req) as resp:
+                raw = resp.read()
+                if "json" in resp.headers.get("Content-Type", ""):
+                    return resp.status, json.loads(raw.decode())
+                return resp.status, raw.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw.decode())
+            except Exception:
+                return e.code, raw.decode("utf-8", "replace")
+
+    def test_cbor_and_es256_roundtrip(self):
+        data = _cbor({"a": [1, -2, b"xy"], "b": "hello"})
+        self.assertEqual(webauthn.cbor_decode(data), {"a": [1, -2, b"xy"], "b": "hello"})
+        authn = FakeAuthenticator()
+        cose = authn.cose_key()
+        key = webauthn.parse_cose_key(cose)
+        self.assertEqual(key["alg"], -7)
+        msg = b"hello passkey"
+        sig = authn.sign(msg)
+        self.assertTrue(webauthn.verify_signature(_b64u(cose), -7, msg, sig))
+        self.assertFalse(webauthn.verify_signature(_b64u(cose), -7, b"tampered", sig))
+
+    def test_passkey_register_login_and_mfa(self):
+        st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "AdminPass123"})
+        self.assertEqual(st, 200)
+        origin = self.base
+        rp_id = "127.0.0.1"
+        authn = FakeAuthenticator()
+
+        # registration
+        st, opt = self.request("POST", "/api/auth/passkeys/register/options", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(opt["rp"]["id"], rp_id)
+        self.assertTrue(any(a["alg"] == -7 for a in opt["pubKeyCredParams"]))
+        cred = authn.registration(opt["challenge"], origin, rp_id)
+        st, d = self.request("POST", "/api/auth/passkeys/register", {"credential": cred, "name": "测试通行密钥"})
+        self.assertEqual(st, 200)
+        st, d = self.request("GET", "/api/auth/passkeys")
+        self.assertEqual(len(d["passkeys"]), 1)
+        self.assertEqual(d["passkeys"][0]["name"], "测试通行密钥")
+        # duplicate registration is rejected by exclude/unique
+        st, opt = self.request("POST", "/api/auth/passkeys/register/options", {})
+        cred = authn.registration(opt["challenge"], origin, rp_id)
+        st, d = self.request("POST", "/api/auth/passkeys/register", {"credential": cred})
+        self.assertEqual(st, 409)
+        # replayed challenge fails
+        st, d = self.request("POST", "/api/auth/passkeys/register", {"credential": cred})
+        self.assertEqual(st, 400)
+
+        # passwordless login with passkey (fresh session, no password)
+        pk_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        st, opt = self.request("POST", "/api/auth/passkeys/login/options", {}, opener=pk_opener)
+        self.assertEqual(st, 200)
+        assertion = authn.assertion(opt["challenge"], origin, rp_id)
+        st, d = self.request("POST", "/api/auth/passkeys/login", {"credential": assertion}, opener=pk_opener)
+        self.assertEqual(st, 200)
+        self.assertEqual(d["user"]["username"], "admin")
+        st, d = self.request("GET", "/api/sites", opener=pk_opener)
+        self.assertEqual(st, 200)
+        # replaying the same assertion challenge is rejected
+        st, d = self.request("POST", "/api/auth/passkeys/login", {"credential": assertion}, opener=pk_opener)
+        self.assertEqual(st, 400)
+        # bad signature is rejected
+        st, opt = self.request("POST", "/api/auth/passkeys/login/options", {}, opener=pk_opener)
+        bad = authn.assertion(opt["challenge"], origin, rp_id)
+        bad["response"]["signature"] = _b64u(_der_sig(1, 2))
+        st, d = self.request("POST", "/api/auth/passkeys/login", {"credential": bad}, opener=pk_opener)
+        self.assertEqual(st, 401)
+
+        # passkey as second factor after password + TOTP enabled
+        st, d = self.request("POST", "/api/auth/mfa/setup")
+        secret = d["secret"]
+        st, d = self.request("POST", "/api/auth/mfa/enable", {"secret": secret, "code": auth.totp_now(secret)})
+        self.assertEqual(st, 200)
+        mfa_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        st, d = self.request("POST", "/api/auth/login",
+                             {"username": "admin", "password": "AdminPass123"}, opener=mfa_opener)
+        self.assertTrue(d.get("mfa_required"))
+        st, d = self.request("GET", "/api/sites", opener=mfa_opener)
+        self.assertEqual(st, 401)
+        st, opt = self.request("POST", "/api/auth/passkeys/mfa/options", {}, opener=mfa_opener)
+        self.assertEqual(st, 200)
+        self.assertTrue(opt["allowCredentials"])
+        assertion = authn.assertion(opt["challenge"], origin, rp_id)
+        st, d = self.request("POST", "/api/auth/passkeys/mfa/verify", {"credential": assertion}, opener=mfa_opener)
+        self.assertEqual(st, 200)
+        st, d = self.request("GET", "/api/sites", opener=mfa_opener)
+        self.assertEqual(st, 200)
+
+        # delete passkey
+        st, d = self.request("GET", "/api/auth/passkeys")
+        pid = d["passkeys"][0]["id"]
+        st, d = self.request("DELETE", f"/api/auth/passkeys/{pid}")
+        self.assertEqual(st, 200)
+        st, d = self.request("GET", "/api/auth/passkeys")
+        self.assertEqual(d["passkeys"], [])
+        st, d = self.request("GET", "/api/auth/security")
+        self.assertEqual(d["passkeys"], 0)

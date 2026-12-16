@@ -24,7 +24,7 @@
 | 接入友好 | 控制台生成嵌入代码；支持 HTML 嵌入、Nginx `sub_filter` 自动注入、SPA 单页、CDN/反代；提供批量接入脚本 |
 | 服务端日志接入 | 无 JS 的 API 服务（如 ip-service）可用 Nginx JSON 访问日志 + `scripts/log_shipper.py` 批量上报，覆盖全部接口请求 |
 | AI 助手 | 内置只读数据分析助手：可配 DeepSeek / 小米 MiMo / 通义千问 / Kimi / Claude / OpenAI 等 OpenAI 或 Anthropic 兼容接口，自动调用统计工具回答流量问题 |
-| 账号安全 | PBKDF2-SHA256 密码哈希、密码强度策略、TOTP 两步验证与恢复码、连续失败锁定、HttpOnly 会话 Cookie、写操作 Origin 校验、CSP |
+| 账号安全 | PBKDF2-SHA256 密码哈希、密码强度策略、TOTP 两步验证（二维码扫码绑定）与恢复码、通行密钥 Passkey（无密码登录 / 替代动态码）、连续失败锁定、HttpOnly 会话 Cookie、写操作 Origin 校验、CSP |
 | 运维简单 | systemd + Nginx + certbot 一键安装；SQLite 在线备份；`update.sh` 一键更新；也提供 Docker |
 
 ## 界面预览

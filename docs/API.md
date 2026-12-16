@@ -92,14 +92,24 @@
 | POST | `/api/auth/login` | `{"username","password"}`；开启 TOTP 时返回 `{"mfa_required": true}` |
 | POST | `/api/auth/mfa/verify` | `{"code": "123456" 或恢复码}`，验证后会话才可访问其他接口 |
 | GET | `/api/auth/me` | 已登录返回 `{user}`；待二次验证返回 `{user:null, mfa_required:true}` |
-| GET | `/api/auth/security` | `{totp_enabled, recovery_codes_left}` |
-| POST | `/api/auth/mfa/setup` | 生成 TOTP 密钥与 `otpauth://` 链接（尚未启用） |
+| GET | `/api/auth/security` | `{totp_enabled, recovery_codes_left, passkeys}` |
+| POST | `/api/auth/mfa/setup` | 生成 TOTP 密钥与 `otpauth://` 链接（尚未启用），前端据此渲染二维码 |
 | POST | `/api/auth/mfa/enable` | `{"secret","code"}`，启用并返回 10 个一次性恢复码 |
 | POST | `/api/auth/mfa/disable` | `{"code"}`，关闭 TOTP（需当前动态码或恢复码） |
 | POST | `/api/auth/mfa/recovery` | `{"code"}`，重新生成恢复码 |
 | POST | `/api/auth/password` | `{"current_password","new_password"}`；至少 8 位且不能纯数字/纯字母 |
+| GET | `/api/auth/passkeys` | 当前账号的通行密钥列表 `{passkeys:[{id,name,alg,transports,created_at,last_used_at}]}` |
+| POST | `/api/auth/passkeys/register/options` | 生成 WebAuthn 注册参数（challenge、rp、user、excludeCredentials） |
+| POST | `/api/auth/passkeys/register` | `{"credential","name"}`，校验并保存 ES256/RS256 通行密钥 |
+| DELETE | `/api/auth/passkeys/{id}` | 移除通行密钥 |
+| POST | `/api/auth/passkeys/login/options` | 生成无密码登录参数（空 allowCredentials，使用可发现凭据） |
+| POST | `/api/auth/passkeys/login` | `{"credential"}`，验证断言后直接建立已通过两步验证的会话 |
+| POST | `/api/auth/passkeys/mfa/options` | 已通过密码、等待两步验证的会话获取验证参数（限定本人通行密钥） |
+| POST | `/api/auth/passkeys/mfa/verify` | `{"credential"}`，用通行密钥替代 TOTP 动态码完成两步验证 |
 
 密码哈希为 PBKDF2-SHA256（210000 轮），连续 5 次失败锁定 15 分钟；会话 Cookie `seo_session` 为 HttpOnly + SameSite=Lax + Secure(HTTPS)。
+
+通行密钥（Passkey / WebAuthn）基于纯标准库实现（`backend/webauthn.py`）：CBOR 解析、COSE 公钥解析、ES256（P-256 ECDSA）与 RS256 验签、一次性 challenge（5 分钟过期）。注册/登录均校验 `clientDataJSON` 的类型、challenge、origin 与 `rpIdHash`，断言校验签名并检查签名计数器；仅支持 `webauthn.create` / `webauthn.get`，不信任证明链（attestation 仅用于自证）。RP ID 默认取请求 Host（可用 `SEO_RP_ID`、`SEO_ORIGIN` 覆盖）。
 
 ## AI 助手（仅管理员）
 

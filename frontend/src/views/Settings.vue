@@ -39,13 +39,19 @@
             </div>
             <template v-else>
               <div class="mfa-step">
-                <b>第 1 步</b>：在身份验证器 App 中手动添加账号，密钥如下（基于时间，6 位数字，30 秒）：
+                <b>第 1 步</b>：使用身份验证器 App（Google Authenticator、Microsoft Authenticator、1Password、Apple 密码等）扫描二维码：
+              </div>
+              <div v-if="qrSvg" class="qr-box" v-html="qrSvg"></div>
+              <div class="mfa-step">
+                无法扫码时，手动输入以下密钥（基于时间，6 位数字，30 秒）：
               </div>
               <div class="secret-box">
                 <span class="mono">{{ mfaSetup.secret }}</span>
                 <MButton size="small" label="复制密钥" @click="copyText(mfaSetup.secret)" />
               </div>
-              <div class="mfa-step">也可复制以下链接在支持 otpauth 的 App 中打开：<span class="mono" style="word-break: break-all">{{ mfaSetup.uri }}</span></div>
+              <div class="mfa-step">
+                在手机浏览器中也可<a :href="mfaSetup.uri" class="mfa-link">点此直接打开身份验证器</a>添加。
+              </div>
               <div class="mfa-step"><b>第 2 步</b>：输入 App 当前显示的 6 位验证码完成绑定：</div>
               <div class="form-grid">
                 <MInput v-model="mfaCode" label="动态验证码" placeholder="6 位数字" autocomplete="one-time-code" fluid />
@@ -72,6 +78,34 @@
               <MButton :loading="mfaBusy" label="重新生成恢复码" @click="regenRecovery" />
               <MButton :loading="mfaBusy" label="关闭两步验证" @click="disableMfa" />
             </div>
+          </div>
+        </DataCard>
+      </div>
+
+      <div class="col-6">
+        <DataCard title="通行密钥（Passkey）" subtitle="使用 Touch ID / Windows Hello / 密码管理器 / 安全密钥免密码登录或作为两步验证">
+          <div class="mfa-steps">
+            <div class="mfa-step">通行密钥保存在你自己的设备中，不会上传到服务器；支持登录页直接无密码登录，也可在开启两步验证后替代 6 位动态码。</div>
+            <div v-if="!passkeyAvailable" class="mfa-step">当前浏览器环境不支持通行密钥（需要 HTTPS 与较新的浏览器）。</div>
+            <template v-else>
+              <div v-if="passkeys.length" class="pk-list">
+                <div v-for="pk in passkeys" :key="pk.id" class="pk-item">
+                  <div class="pk-info">
+                    <div class="pk-name"><Icon name="key" :size="15" /> {{ pk.name }}</div>
+                    <div class="pk-meta text-sm muted">
+                      添加于 {{ fmtDateTime(pk.created_at) }} ·
+                      {{ pk.last_used_at ? `最近使用 ${fmtDateTime(pk.last_used_at)}` : '尚未使用' }}
+                    </div>
+                  </div>
+                  <button class="link-btn" @click="removePasskey(pk)">移除</button>
+                </div>
+              </div>
+              <div v-else class="mfa-step">尚未添加通行密钥。</div>
+              <div v-if="pkError" class="login-error" style="margin: 0">{{ pkError }}</div>
+              <div class="flex gap-8">
+                <MButton type="primary" :loading="pkBusy" label="添加通行密钥" @click="addPasskey" />
+              </div>
+            </template>
           </div>
         </DataCard>
       </div>
@@ -195,9 +229,12 @@ import { MSwitch } from 'morya-ui/switch'
 import { message } from 'morya-ui/message'
 import { useTheme } from '../theme'
 import DataCard from '../components/DataCard.vue'
+import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { logoutLocal, state } from '../store'
 import { fmtDateTime } from '../utils'
+import { passkeySupported, registerPasskey } from '../webauthn'
+import qrcode from 'qrcode-generator'
 
 const router = useRouter()
 const { theme, setTheme } = useTheme()
@@ -212,6 +249,34 @@ const mfaCode = ref('')
 const mfaError = ref('')
 const mfaBusy = ref(false)
 const recoveryCodes = ref([])
+
+const passkeys = ref([])
+const pkBusy = ref(false)
+const pkError = ref('')
+const passkeyAvailable = passkeySupported()
+
+const qrSvg = computed(() => {
+  const uri = mfaSetup.value && mfaSetup.value.uri
+  if (!uri) return ''
+  try {
+    const qr = qrcode(0, 'M')
+    qr.addData(uri)
+    qr.make()
+    const count = qr.getModuleCount()
+    const cell = 4
+    const margin = 3
+    const size = (count + margin * 2) * cell
+    let d = ''
+    for (let r = 0; r < count; r += 1) {
+      for (let c = 0; c < count; c += 1) {
+        if (qr.isDark(r, c)) d += `M${(c + margin) * cell} ${(r + margin) * cell}h${cell}v${cell}h-${cell}z`
+      }
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="200" height="200" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#ffffff"/><path d="${d}" fill="#000000"/></svg>`
+  } catch (e) {
+    return ''
+  }
+})
 
 const ai = reactive({
   enabled: false, provider: 'deepseek', base_url: '', model: '', api_key: '',
@@ -357,6 +422,48 @@ async function disableMfa() {
   }
 }
 
+async function loadPasskeys() {
+  try {
+    const d = await api.get('/api/auth/passkeys')
+    passkeys.value = d.passkeys || []
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function addPasskey() {
+  pkError.value = ''
+  pkBusy.value = true
+  try {
+    const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '设备'
+    const name = `${platform} · ${new Date().toLocaleDateString('zh-CN')}`
+    await registerPasskey(name)
+    message.success('通行密钥已添加')
+    await loadPasskeys()
+    await loadSecurity()
+  } catch (e) {
+    pkError.value = e.message || '添加失败'
+  } finally {
+    pkBusy.value = false
+  }
+}
+
+async function removePasskey(pk) {
+  if (!window.confirm(`确认移除通行密钥「${pk.name}」吗？移除后该设备将无法用此密钥登录。`)) return
+  pkError.value = ''
+  pkBusy.value = true
+  try {
+    await api.del(`/api/auth/passkeys/${pk.id}`)
+    message.success('已移除')
+    await loadPasskeys()
+    await loadSecurity()
+  } catch (e) {
+    pkError.value = e.message || '移除失败'
+  } finally {
+    pkBusy.value = false
+  }
+}
+
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text)
@@ -441,6 +548,7 @@ async function clearAiKey() {
 
 onMounted(async () => {
   loadSecurity()
+  loadPasskeys()
   loadAi()
   try {
     Object.assign(health, await api.get('/api/health'))

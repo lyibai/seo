@@ -30,10 +30,18 @@
           <MInput v-model="username" label="用户名" placeholder="admin" autocomplete="username" fluid />
           <MInput v-model="password" label="密码" type="password" placeholder="请输入密码" autocomplete="current-password" fluid />
           <MButton type="primary" html-type="submit" block size="large" :loading="loading" label="登录" />
+          <template v-if="passkeyAvailable">
+            <div class="login-divider"><span>或</span></div>
+            <MButton block size="large" :loading="pkLoading" label="使用通行密钥登录" @click="loginWithPasskey" />
+          </template>
         </div>
         <div v-else class="form-grid">
           <MInput v-model="code" label="动态验证码" placeholder="6 位数字或恢复码" autocomplete="one-time-code" fluid />
           <MButton type="primary" html-type="submit" block size="large" :loading="loading" label="验证并进入" />
+          <template v-if="passkeyAvailable">
+            <div class="login-divider"><span>或</span></div>
+            <MButton block size="large" :loading="pkLoading" label="使用通行密钥验证" @click="verifyWithPasskey" />
+          </template>
           <button type="button" class="link-btn" @click="backToCredentials">返回重新登录</button>
         </div>
       </form>
@@ -49,13 +57,16 @@ import { MButton } from 'morya-ui/button'
 import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { ensureUser, loadSites, state } from '../store'
+import { passkeyLogin, passkeyMfaVerify, passkeySupported } from '../webauthn'
 
 const username = ref('')
 const password = ref('')
 const code = ref('')
 const step = ref('credentials')
 const loading = ref(false)
+const pkLoading = ref(false)
 const error = ref('')
+const passkeyAvailable = passkeySupported()
 const route = useRoute()
 const router = useRouter()
 
@@ -82,6 +93,32 @@ async function finishLogin(d) {
   await loadSites(true).catch(() => {})
   const next = typeof route.query.next === 'string' && route.query.next.startsWith('/') ? route.query.next : '/'
   router.replace(next)
+}
+
+async function loginWithPasskey() {
+  error.value = ''
+  pkLoading.value = true
+  try {
+    const d = await passkeyLogin()
+    await finishLogin(d)
+  } catch (e) {
+    error.value = e.message || '通行密钥登录失败'
+  } finally {
+    pkLoading.value = false
+  }
+}
+
+async function verifyWithPasskey() {
+  error.value = ''
+  pkLoading.value = true
+  try {
+    const d = await passkeyMfaVerify()
+    await finishLogin(d)
+  } catch (e) {
+    error.value = e.message || '通行密钥验证失败'
+  } finally {
+    pkLoading.value = false
+  }
 }
 
 async function submit() {

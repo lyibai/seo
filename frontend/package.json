@@ -11,6 +11,7 @@
   "dependencies": {
     "echarts": "^5.6.0",
     "morya-ui": "^0.5.7",
+    "qrcode-generator": "1.4.4",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
   },

@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ai as ai_module  # noqa: E402
 import auth  # noqa: E402
+import webauthn  # noqa: E402
 from auth import (  # noqa: E402
     LoginLimiter,
     RateLimiter,
@@ -314,7 +315,268 @@ def api_security_status(ctx):
     left = conn.execute(
         "SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used=0", (ctx["user"]["id"],)
     ).fetchone()["c"]
-    return {"totp_enabled": bool(row and row["totp_enabled"]), "recovery_codes_left": left}
+    pks = conn.execute(
+        "SELECT COUNT(*) AS c FROM passkeys WHERE user_id=?", (ctx["user"]["id"],)
+    ).fetchone()["c"]
+    return {
+        "totp_enabled": bool(row and row["totp_enabled"]),
+        "recovery_codes_left": left,
+        "passkeys": pks,
+    }
+
+
+# --------------------------------------------------------------------------- passkeys (WebAuthn)
+
+def _rp_context(ctx):
+    """Derive WebAuthn rpId and origin from the request host (or env override)."""
+    host = (get_header(ctx["headers"], "Host", "") or "").strip().lower().split(",")[0].strip()
+    hostname = host
+    if hostname.startswith("["):
+        hostname = hostname.split("]", 1)[0].lstrip("[")
+    elif hostname.count(":") == 1:
+        hostname = hostname.split(":", 1)[0]
+    rp_id = os.environ.get("SEO_RP_ID") or hostname or "seo.lyb-world.com"
+    origin = os.environ.get("SEO_ORIGIN") or (("https" if ctx["is_https"] else "http") + "://" + host)
+    return origin, rp_id
+
+
+@route("GET", r"/api/auth/passkeys")
+def api_passkeys_list(ctx):
+    rows = ctx["conn"].execute(
+        "SELECT id, name, alg, transports, created_at, last_used_at FROM passkeys WHERE user_id=? ORDER BY id",
+        (ctx["user"]["id"],),
+    ).fetchall()
+    return {"passkeys": [dict(r) for r in rows]}
+
+
+@route("POST", r"/api/auth/passkeys/register/options")
+def api_passkey_register_options(ctx):
+    user = ctx["user"]
+    conn = ctx["conn"]
+    origin, rp_id = _rp_context(ctx)
+    rows = conn.execute(
+        "SELECT credential_id, transports FROM passkeys WHERE user_id=?", (user["id"],)
+    ).fetchall()
+    exclude = []
+    for r in rows:
+        item = {"type": "public-key", "id": r["credential_id"]}
+        transports = [t for t in (r["transports"] or "").split(",") if t]
+        if transports:
+            item["transports"] = transports
+        exclude.append(item)
+    challenge = webauthn.challenges.issue("register", user_id=user["id"], origin=origin, rp_id=rp_id)
+    return {
+        "challenge": challenge,
+        "rp": {"id": rp_id, "name": "Lyb Analytics"},
+        "user": {
+            "id": base64.urlsafe_b64encode(str(user["id"]).encode("utf-8")).decode("ascii").rstrip("="),
+            "name": user["username"],
+            "displayName": user["username"],
+        },
+        "pubKeyCredParams": [{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -257}],
+        "timeout": 60000,
+        "attestation": "none",
+        "authenticatorSelection": {
+            "residentKey": "required",
+            "requireResidentKey": True,
+            "userVerification": "preferred",
+        },
+        "excludeCredentials": exclude,
+    }
+
+
+@route("POST", r"/api/auth/passkeys/register")
+def api_passkey_register(ctx):
+    body = ctx["json"]()
+    credential = body.get("credential")
+    try:
+        client = webauthn.read_client_data(credential)
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_passkey")
+    challenge = str(client.get("challenge") or "")
+    rec = webauthn.challenges.consume(challenge, "register")
+    if not rec or rec.get("user_id") != ctx["user"]["id"]:
+        raise ApiError(400, "通行密钥注册已超时，请重试", "passkey_expired")
+    try:
+        data = webauthn.verify_registration(credential, rec["origin"], rec["rp_id"], challenge)
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_passkey")
+    conn = ctx["conn"]
+    exists = conn.execute(
+        "SELECT id FROM passkeys WHERE credential_id=?", (data["credential_id"],)
+    ).fetchone()
+    if exists:
+        raise ApiError(409, "该通行密钥已经添加过", "passkey_exists")
+    now = now_ts()
+    name = clean_text(body.get("name"), 60) or "通行密钥"
+    cur = conn.execute(
+        """INSERT INTO passkeys(user_id, credential_id, public_key, alg, sign_count, name, transports, created_at)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (ctx["user"]["id"], data["credential_id"], data["public_key"], data["alg"],
+         data["sign_count"], name, data["transports"], now),
+    )
+    conn.commit()
+    audit(conn, "passkey_added", ctx["user"]["username"], name)
+    conn.commit()
+    return {
+        "ok": True,
+        "passkey": {"id": cur.lastrowid, "name": name, "alg": data["alg"],
+                    "created_at": now, "last_used_at": 0},
+    }
+
+
+@route("DELETE", r"/api/auth/passkeys/(\d+)")
+def api_passkey_delete(ctx):
+    pid = int(ctx["match"][0])
+    conn = ctx["conn"]
+    row = conn.execute(
+        "SELECT id, name FROM passkeys WHERE id=? AND user_id=?", (pid, ctx["user"]["id"])
+    ).fetchone()
+    if not row:
+        raise ApiError(404, "通行密钥不存在", "not_found")
+    conn.execute("DELETE FROM passkeys WHERE id=?", (pid,))
+    conn.commit()
+    audit(conn, "passkey_removed", ctx["user"]["username"], row["name"])
+    conn.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/auth/passkeys/login/options", False)
+def api_passkey_login_options(ctx):
+    origin, rp_id = _rp_context(ctx)
+    challenge = webauthn.challenges.issue("login", origin=origin, rp_id=rp_id)
+    return {
+        "challenge": challenge,
+        "rpId": rp_id,
+        "timeout": 60000,
+        "userVerification": "preferred",
+        "allowCredentials": [],
+    }
+
+
+@route("POST", r"/api/auth/passkeys/login", False)
+def api_passkey_login(ctx):
+    ip = ctx["ip"]
+    if login_limiter.blocked(ip):
+        raise ApiError(429, "尝试过于频繁，请 15 分钟后再试", "rate_limited")
+    body = ctx["json"]()
+    credential = body.get("credential")
+    try:
+        client = webauthn.read_client_data(credential)
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_passkey")
+    challenge = str(client.get("challenge") or "")
+    rec = webauthn.challenges.consume(challenge, "login")
+    if not rec:
+        raise ApiError(400, "通行密钥验证已超时，请重试", "passkey_expired")
+    conn = ctx["conn"]
+    cred_id = str((credential or {}).get("id") or "")
+    pk = conn.execute("SELECT * FROM passkeys WHERE credential_id=?", (cred_id,)).fetchone()
+    if not pk:
+        login_limiter.fail(ip)
+        raise ApiError(401, "未找到对应的通行密钥，请先使用密码登录后在设置中添加", "unknown_passkey")
+    try:
+        res = webauthn.verify_assertion(credential, rec["origin"], rec["rp_id"], dict(pk), challenge)
+    except ValueError as e:
+        login_limiter.fail(ip)
+        audit(conn, "passkey_login_failed", cred_id[:32], str(e)[:120])
+        conn.commit()
+        raise ApiError(401, str(e), "invalid_passkey")
+    user_handle = (credential.get("response") or {}).get("userHandle")
+    if user_handle:
+        try:
+            decoded = webauthn.b64u_decode(user_handle).decode("utf-8")
+        except Exception:
+            decoded = ""
+        if decoded != str(pk["user_id"]):
+            raise ApiError(401, "通行密钥与账号不匹配", "invalid_passkey")
+    user = conn.execute("SELECT id, username FROM users WHERE id=?", (pk["user_id"],)).fetchone()
+    if not user:
+        raise ApiError(401, "账号不存在", "invalid_passkey")
+    now = now_ts()
+    conn.execute(
+        "UPDATE passkeys SET sign_count=?, last_used_at=? WHERE id=?", (res["sign_count"], now, pk["id"])
+    )
+    conn.execute(
+        "UPDATE users SET failed_logins=0, locked_until=0, last_login=? WHERE id=?", (now, user["id"])
+    )
+    login_limiter.reset(ip)
+    purge_expired_sessions(conn)
+    token = create_session(conn, user["id"], ip, ctx["headers"].get("User-Agent", ""), mfa_ok=1)
+    audit(conn, "passkey_login", user["username"], ip)
+    conn.commit()
+    ctx["set_cookie"] = make_cookie(token, ctx["is_https"], SESSION_TTL)
+    return {"user": {"id": user["id"], "username": user["username"]}}
+
+
+@route("POST", r"/api/auth/passkeys/mfa/options", False)
+def api_passkey_mfa_options(ctx):
+    conn = ctx["conn"]
+    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    sess = get_session(conn, token)
+    if not sess:
+        raise ApiError(401, "请先登录", "unauthorized")
+    if sess["mfa_ok"]:
+        return {"ok": True, "passkeys": []}
+    rows = conn.execute(
+        "SELECT credential_id, transports FROM passkeys WHERE user_id=?", (sess["user"]["id"],)
+    ).fetchall()
+    if not rows:
+        raise ApiError(400, "尚未添加通行密钥，请先使用验证码完成登录，再到设置中添加", "no_passkey")
+    origin, rp_id = _rp_context(ctx)
+    challenge = webauthn.challenges.issue("mfa", user_id=sess["user"]["id"], origin=origin, rp_id=rp_id)
+    allow = []
+    for r in rows:
+        item = {"type": "public-key", "id": r["credential_id"]}
+        transports = [t for t in (r["transports"] or "").split(",") if t]
+        if transports:
+            item["transports"] = transports
+        allow.append(item)
+    return {
+        "challenge": challenge,
+        "rpId": rp_id,
+        "timeout": 60000,
+        "userVerification": "preferred",
+        "allowCredentials": allow,
+    }
+
+
+@route("POST", r"/api/auth/passkeys/mfa/verify", False)
+def api_passkey_mfa_verify(ctx):
+    conn = ctx["conn"]
+    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    sess = get_session(conn, token)
+    if not sess:
+        raise ApiError(401, "请先登录", "unauthorized")
+    if sess["mfa_ok"]:
+        return {"user": sess["user"]}
+    body = ctx["json"]()
+    credential = body.get("credential")
+    try:
+        client = webauthn.read_client_data(credential)
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_passkey")
+    challenge = str(client.get("challenge") or "")
+    rec = webauthn.challenges.consume(challenge, "mfa")
+    if not rec or rec.get("user_id") != sess["user"]["id"]:
+        raise ApiError(400, "通行密钥验证已超时，请重试", "passkey_expired")
+    cred_id = str((credential or {}).get("id") or "")
+    pk = conn.execute(
+        "SELECT * FROM passkeys WHERE credential_id=? AND user_id=?", (cred_id, sess["user"]["id"])
+    ).fetchone()
+    if not pk:
+        raise ApiError(401, "未找到对应的通行密钥", "unknown_passkey")
+    try:
+        res = webauthn.verify_assertion(credential, rec["origin"], rec["rp_id"], dict(pk), challenge)
+    except ValueError as e:
+        raise ApiError(401, str(e), "invalid_passkey")
+    conn.execute(
+        "UPDATE passkeys SET sign_count=?, last_used_at=? WHERE id=?", (res["sign_count"], now_ts(), pk["id"])
+    )
+    set_session_mfa(conn, token)
+    audit(conn, "mfa_passkey_verified", sess["user"]["username"], ctx["ip"])
+    conn.commit()
+    return {"user": sess["user"]}
 
 
 # --------------------------------------------------------------------------- AI assistant

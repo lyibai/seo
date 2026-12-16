@@ -1,0 +1,124 @@
+import { api } from './api'
+
+function b64urlToBuf(value) {
+  const s = String(value || '').replace(/-/g, '+').replace(/_/g, '/')
+  const padded = s + '='.repeat((4 - (s.length % 4)) % 4)
+  const bin = atob(padded)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i)
+  return out.buffer
+}
+
+function bufToB64url(buf) {
+  if (!buf) return null
+  const bytes = new Uint8Array(buf)
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i])
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function serializeAssertion(cred) {
+  const r = cred.response
+  return {
+    id: cred.id,
+    rawId: bufToB64url(cred.rawId),
+    type: cred.type,
+    response: {
+      clientDataJSON: bufToB64url(r.clientDataJSON),
+      authenticatorData: bufToB64url(r.authenticatorData),
+      signature: bufToB64url(r.signature),
+      userHandle: r.userHandle ? bufToB64url(r.userHandle) : null,
+    },
+  }
+}
+
+function credentialError(e, fallback) {
+  const name = e && e.name
+  if (name === 'NotAllowedError') return new Error('操作已取消、超时，或当前设备没有可用的通行密钥')
+  if (name === 'InvalidStateError') return new Error('该设备上已存在此通行密钥，无需重复添加')
+  if (name === 'SecurityError') return new Error('当前页面环境不支持通行密钥（需要 HTTPS）')
+  if (name === 'NotSupportedError') return new Error('当前浏览器或设备不支持通行密钥')
+  if (name === 'AbortError') return new Error('操作已取消')
+  return new Error((e && e.message) || fallback)
+}
+
+function normalizeTransports(list) {
+  return (list || []).reduce((acc, item) => {
+    acc[item] = true
+    return acc
+  }, {})
+}
+
+export function passkeySupported() {
+  return typeof window !== 'undefined' && typeof window.PublicKeyCredential !== 'undefined' && !!(navigator.credentials && navigator.credentials.create)
+}
+
+export async function registerPasskey(name) {
+  if (!passkeySupported()) throw new Error('当前浏览器不支持通行密钥，请使用支持 WebAuthn 的现代浏览器')
+  const opt = await api.post('/api/auth/passkeys/register/options', {})
+  const publicKey = {
+    challenge: b64urlToBuf(opt.challenge),
+    rp: opt.rp,
+    user: { id: b64urlToBuf(opt.user.id), name: opt.user.name, displayName: opt.user.displayName },
+    pubKeyCredParams: opt.pubKeyCredParams,
+    timeout: opt.timeout || 60000,
+    attestation: opt.attestation || 'none',
+    authenticatorSelection: opt.authenticatorSelection || { residentKey: 'required', userVerification: 'preferred' },
+    excludeCredentials: (opt.excludeCredentials || []).map((c) => ({
+      ...c,
+      id: b64urlToBuf(c.id),
+      transports: c.transports ? normalizeTransports(c.transports) : undefined,
+    })),
+  }
+  let cred
+  try {
+    cred = await navigator.credentials.create({ publicKey })
+  } catch (e) {
+    throw credentialError(e, '通行密钥创建失败')
+  }
+  if (!cred) throw new Error('未创建通行密钥')
+  const r = cred.response
+  const credential = {
+    id: cred.id,
+    rawId: bufToB64url(cred.rawId),
+    type: cred.type,
+    response: {
+      clientDataJSON: bufToB64url(r.clientDataJSON),
+      attestationObject: bufToB64url(r.attestationObject),
+      transports: typeof r.getTransports === 'function' ? r.getTransports() : [],
+    },
+  }
+  return api.post('/api/auth/passkeys/register', { credential, name: name || '通行密钥' })
+}
+
+async function getAssertion(optionsPath, verifyPath) {
+  if (!passkeySupported()) throw new Error('当前浏览器不支持通行密钥，请使用支持 WebAuthn 的现代浏览器')
+  const opt = await api.post(optionsPath, {})
+  const publicKey = {
+    challenge: b64urlToBuf(opt.challenge),
+    rpId: opt.rpId,
+    timeout: opt.timeout || 60000,
+    userVerification: opt.userVerification || 'preferred',
+    allowCredentials: (opt.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64urlToBuf(c.id),
+      transports: c.transports ? normalizeTransports(c.transports) : undefined,
+    })),
+  }
+  let cred
+  try {
+    cred = await navigator.credentials.get({ publicKey })
+  } catch (e) {
+    throw credentialError(e, '通行密钥验证失败')
+  }
+  if (!cred) throw new Error('未获取到通行密钥')
+  return api.post(verifyPath, { credential: serializeAssertion(cred) })
+}
+
+export function passkeyLogin() {
+  return getAssertion('/api/auth/passkeys/login/options', '/api/auth/passkeys/login')
+}
+
+export function passkeyMfaVerify() {
+  return getAssertion('/api/auth/passkeys/mfa/options', '/api/auth/passkeys/mfa/verify')
+}

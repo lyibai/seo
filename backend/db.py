@@ -6,7 +6,7 @@ import sqlite3
 import string
 import time
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS recovery_codes (
     user_id   INTEGER NOT NULL,
     code_hash TEXT NOT NULL,
     used      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS passkeys (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key    TEXT NOT NULL,
+    alg           INTEGER NOT NULL,
+    sign_count    INTEGER NOT NULL DEFAULT 0,
+    name          TEXT NOT NULL DEFAULT '',
+    transports    TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    last_used_at  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -133,6 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_pv_ts ON pageviews(ts);
 CREATE INDEX IF NOT EXISTS idx_ev_site_ts ON events(site_id, ts);
 CREATE INDEX IF NOT EXISTS idx_ev_site_name ON events(site_id, name, ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
 """
 
 # Idempotent additive migrations: existing databases are upgraded in place.
