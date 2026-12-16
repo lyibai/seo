@@ -1019,6 +1019,7 @@ def build_parser():
     sub = p.add_subparsers(dest="command")
 
     s = sub.add_parser("serve", help="run the HTTP server")
+    s.add_argument("--db", default=argparse.SUPPRESS, help="SQLite database path (alternative to the global --db)")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8787)
     s.add_argument("--username", default=None)
