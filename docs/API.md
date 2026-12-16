@@ -115,12 +115,19 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/ai/config` | 读取配置（API Key 脱敏为 `sk-xx...abcd`，附服务商预设） |
-| PUT | `/api/ai/config` | 更新 `enabled/provider/base_url/model/api_key/temperature/max_tokens/system_prompt`；`clear_key:true` 清除 Key |
+| GET | `/api/ai/config` | 读取配置（API Key 脱敏为 `sk-xx...abcd`，附服务商预设、`allow_upload`、`max_upload_mb`） |
+| PUT | `/api/ai/config` | 更新 `enabled/provider/base_url/model/api_key/temperature/max_tokens/system_prompt/allow_upload/max_upload_mb`；`clear_key:true` 清除 Key |
 | POST | `/api/ai/test` | 用已保存配置发一条最小请求验证连通性 |
-| POST | `/api/ai/chat` | `{"messages":[{role,content}],"site":"all|{id}"}` → `{reply, calls, usage, model}` |
+| POST | `/api/ai/chat` | `{"messages":[{role,content}],"site":"all|{id}","mode":"chat|agent"}` → `{reply, calls, usage, model, mode, pending}` |
+| POST | `/api/ai/upload` | `{"name","data"(base64 或 data URL)}` → `{filename, kind, chars, truncated, content}`；解析 txt/md/csv/tsv/json/log/xml/yaml/html + xlsx + docx + pdf（纯标准库），单文件上限由 `max_upload_mb`（1–20，默认 5）控制 |
+| POST | `/api/ai/confirm/options` | `{"token","passkey":true?}` → `{methods:{totp,passkey}, passkey?}`：确认卡可用的一次性身份校验方式 |
+| POST | `/api/ai/confirm` | `{"token","code"? 或 "credential"?}`：校验通过后执行整张操作卡，返回 `{results:[{tool,label,summary,ok,result\|error}], verified_by}` |
+| POST | `/api/ai/cancel` | `{"token"}` 取消待确认操作卡（同样单次使用） |
 
-助手只读：模型通过固定工具查询 `list_sites / get_overview / get_trend / get_top_pages / get_breakdown / get_hourly / get_top_ips / get_events / search_visits / compare_sites`，不接触 SQL，也不能修改数据。
+- **对话模式（`mode=chat`）**：不向模型提供任何工具，仅基于上下文对话。
+- **Agent 模式（`mode=agent`）**：只读查询工具自动执行：`list_sites / get_overview / get_trend / get_top_pages / get_breakdown / get_hourly / get_top_ips / get_events / search_visits / compare_sites`；管理类写工具（`create_site / update_site / clear_site_data`）**不会在模型循环内执行**，而是汇总成一张待确认操作卡（`pending.token` + actions，最多 10 项，15 分钟有效，存 `ai_pending` 表，token 只存哈希、单次使用）。
+- **确认身份校验**：若账号开启了 TOTP 两步验证，确认时需提供 6 位动态码或恢复码；若添加了通行密钥，可用通行密钥确认；两者都未配置时登录会话即可直接确认。执行结果通过控制台同一套校验逻辑写库并记录 `audit_log`（`ai_actions_confirmed`）。
+- 模型永远拿不到 SQL，也不能绕过确认卡直接修改数据。
 
 ## 服务端日志批量采集
 

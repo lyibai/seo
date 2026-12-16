@@ -724,3 +724,258 @@ class PasskeyTests(unittest.TestCase):
         self.assertEqual(d["passkeys"], [])
         st, d = self.request("GET", "/api/auth/security")
         self.assertEqual(d["passkeys"], 0)
+
+
+class AiAgentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["SEO_ALLOW_ANY_ORIGIN"] = "0"
+        os.environ["SEO_SECRET"] = "test-secret-4"
+        os.environ["SEO_QUIET"] = "1"
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test4.db")
+        db.init_db(cls.db_path)
+        conn = db.connect(cls.db_path)
+        auth.ensure_admin(conn, "admin", "AdminPass123")
+        conn.close()
+        cls.httpd = app_module.AnalyticsServer(("127.0.0.1", 0), app_module.Handler, cls.db_path)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(CookieJar())
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def request(self, method, path, data=None, opener=None):
+        body = None
+        hdrs = {}
+        if data is not None:
+            body = json.dumps(data).encode()
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method=method)
+        try:
+            with (opener or self.opener).open(req) as resp:
+                raw = resp.read()
+                if "json" in resp.headers.get("Content-Type", ""):
+                    return resp.status, json.loads(raw.decode())
+                return resp.status, raw.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw.decode())
+            except Exception:
+                return e.code, raw.decode("utf-8", "replace")
+
+    def _zip_bytes(self, files):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, content in files.items():
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+    def login(self, opener):
+        st, d = self.request("POST", "/api/auth/login",
+                             {"username": "admin", "password": "AdminPass123"}, opener=opener)
+        if st == 200 and d.get("mfa_required"):
+            conn = db.connect(self.db_path)
+            row = conn.execute("SELECT totp_secret FROM users WHERE username='admin'").fetchone()
+            conn.close()
+            st, d = self.request("POST", "/api/auth/mfa/verify",
+                                 {"code": auth.totp_now(row["totp_secret"])}, opener=opener)
+        return st, d
+
+    def test_upload_extract_and_settings(self):
+        st, d = self.login(self.opener)
+        self.assertEqual(st, 200)
+
+        # plain text / csv
+        raw = "路径,访问量\n/,120\n/blog,45\n".encode("utf-8")
+        st, d = self.request("POST", "/api/ai/upload",
+                             {"name": "report.csv", "data": base64.b64encode(raw).decode()})
+        self.assertEqual(st, 200)
+        self.assertIn("/blog", d["content"])
+        self.assertEqual(d["filename"], "report.csv")
+
+        # xlsx (zip + XML, stdlib parser)
+        xlsx = self._zip_bytes({
+            "xl/sharedStrings.xml":
+                '<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<si><t>页面</t></si><si><t>PV</t></si><si><t>/pricing</t></si></sst>',
+            "xl/worksheets/sheet1.xml":
+                '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1"><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>'
+                '<row r="2"><c t="s"><v>2</v></c><c><v>88</v></c></row></sheetData></worksheet>',
+        })
+        st, d = self.request("POST", "/api/ai/upload",
+                             {"name": "data.xlsx", "data": base64.b64encode(xlsx).decode()})
+        self.assertEqual(st, 200)
+        self.assertIn("/pricing", d["content"])
+        self.assertIn("88", d["content"])
+
+        # docx
+        docx = self._zip_bytes({
+            "word/document.xml":
+                '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>流量周报</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>本周 PV 增长 12%</w:t></w:r></w:p></w:body></w:document>',
+        })
+        st, d = self.request("POST", "/api/ai/upload",
+                             {"name": "weekly.docx", "data": base64.b64encode(docx).decode()})
+        self.assertEqual(st, 200)
+        self.assertIn("流量周报", d["content"])
+        self.assertIn("增长 12%", d["content"])
+
+        # unsupported type
+        st, d = self.request("POST", "/api/ai/upload",
+                             {"name": "tool.exe", "data": base64.b64encode(b"MZ\x00\x00").decode()})
+        self.assertEqual(st, 400)
+
+        # upload switch
+        st, cfg = self.request("PUT", "/api/ai/config", {"allow_upload": False, "max_upload_mb": 2})
+        self.assertEqual(st, 200)
+        self.assertFalse(cfg["allow_upload"])
+        self.assertEqual(cfg["max_upload_mb"], 2)
+        st, d = self.request("POST", "/api/ai/upload",
+                             {"name": "a.txt", "data": base64.b64encode(b"hello").decode()})
+        self.assertEqual(st, 403)
+        st, cfg = self.request("PUT", "/api/ai/config", {"allow_upload": True, "max_upload_mb": 5})
+        self.assertTrue(cfg["allow_upload"])
+        self.assertEqual(cfg["max_upload_mb"], 5)
+
+    def test_agent_pending_confirm_and_chat_mode(self):
+        import ai as ai_module
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        st, d = self.login(op)
+        self.assertEqual(st, 200)
+        # ensure TOTP is disabled for the first part of this test
+        conn = db.connect(self.db_path)
+        conn.execute("UPDATE users SET totp_enabled=0, totp_secret='' WHERE username='admin'")
+        conn.commit()
+        conn.close()
+        st, cfg = self.request("PUT", "/api/ai/config", {
+            "enabled": True, "provider": "deepseek", "base_url": "https://example.invalid/v1",
+            "model": "test-model", "api_key": "sk-test-key",
+        }, opener=op)
+        self.assertEqual(st, 200)
+
+        payloads = []
+        original_post = ai_module._post
+
+        def fake_post(url, payload, headers, timeout=90):
+            payloads.append(payload)
+            msgs = payload.get("messages") or []
+            if "tools" in payload and not any(m.get("role") == "tool" for m in msgs):
+                return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "create_site", "arguments": json.dumps({
+                        "name": "AI 新站", "domain": "ai-new.example.com",
+                        "aliases": "www.ai-new.example.com", "track_bots": True})},
+                }]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+            return {"choices": [{"message": {"role": "assistant", "content": "已生成创建站点的待确认操作卡。"}}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6}}
+
+        ai_module._post = fake_post
+        try:
+            # chat mode: no tools in payload, no pending
+            st, d = self.request("POST", "/api/ai/chat",
+                                 {"messages": [{"role": "user", "content": "你好"}], "mode": "chat"}, opener=op)
+            self.assertEqual(st, 200)
+            self.assertIsNone(d.get("pending"))
+            self.assertNotIn("tools", payloads[0])
+            self.assertEqual(d["reply"], "已生成创建站点的待确认操作卡。")
+
+            # agent mode: write tool becomes pending, site not created yet
+            payloads.clear()
+            st, d = self.request("POST", "/api/ai/chat",
+                                 {"messages": [{"role": "user", "content": "帮我创建一个站点 ai-new.example.com"}],
+                                  "mode": "agent"}, opener=op)
+            self.assertEqual(st, 200)
+            self.assertIn("tools", payloads[0])
+            self.assertTrue(d["pending"]["token"])
+            self.assertEqual(d["pending"]["actions"][0]["tool"], "create_site")
+            self.assertEqual(d["calls"][0]["status"], "pending")
+            st, sites = self.request("GET", "/api/sites", opener=op)
+            self.assertEqual(len(sites["sites"]), 0)
+
+            token = d["pending"]["token"]
+            st, opt = self.request("POST", "/api/ai/confirm/options", {"token": token}, opener=op)
+            self.assertEqual(st, 200)
+            self.assertEqual(opt["methods"], {"totp": False, "passkey": False})
+
+            st, res = self.request("POST", "/api/ai/confirm", {"token": token}, opener=op)
+            self.assertEqual(st, 200)
+            self.assertTrue(res["results"][0]["ok"])
+            self.assertEqual(res["results"][0]["result"]["domain"], "ai-new.example.com")
+            st, sites = self.request("GET", "/api/sites", opener=op)
+            self.assertEqual(len(sites["sites"]), 1)
+            new_site = sites["sites"][0]
+            self.assertTrue(new_site["settings"].get("track_bots"))
+            # single-use token
+            st, res = self.request("POST", "/api/ai/confirm", {"token": token}, opener=op)
+            self.assertEqual(st, 404)
+
+            # update_site (merge settings, do not wipe track_bots) then clear_site_data
+            calls = []
+
+            def fake_update(url, payload, headers, timeout=90):
+                msgs = payload.get("messages") or []
+                if "tools" in payload and not any(m.get("role") == "tool" for m in msgs):
+                    return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_u", "type": "function",
+                        "function": {"name": "update_site", "arguments": json.dumps({
+                            "site": "ai-new.example.com", "enabled": False, "exclude_paths": "/admin,/api"})},
+                    }]}}], "usage": {}}
+                return {"choices": [{"message": {"role": "assistant", "content": "待确认修改"}}], "usage": {}}
+
+            ai_module._post = fake_update
+            st, d = self.request("POST", "/api/ai/chat",
+                                 {"messages": [{"role": "user", "content": "暂停 ai-new.example.com 采集"}],
+                                  "mode": "agent"}, opener=op)
+            self.assertTrue(d["pending"])
+            st, res = self.request("POST", "/api/ai/confirm", {"token": d["pending"]["token"]}, opener=op)
+            self.assertTrue(res["results"][0]["ok"])
+            settings = res["results"][0]["result"]["settings"]
+            self.assertFalse(settings["enabled"])
+            self.assertTrue(settings["track_bots"])
+            self.assertEqual(settings["exclude_paths"], ["/admin", "/api"])
+
+            # cancel leaves nothing
+            ai_module._post = fake_post
+            st, d = self.request("POST", "/api/ai/chat",
+                                 {"messages": [{"role": "user", "content": "再建一个站点"}], "mode": "agent"}, opener=op)
+            tok2 = d["pending"]["token"]
+            st, res = self.request("POST", "/api/ai/cancel", {"token": tok2}, opener=op)
+            self.assertEqual(st, 200)
+            st, res = self.request("POST", "/api/ai/confirm", {"token": tok2}, opener=op)
+            self.assertEqual(st, 404)
+
+            # step-up: when TOTP enabled, confirm requires a valid code
+            st, d = self.request("POST", "/api/auth/mfa/setup", opener=op)
+            secret = d["secret"]
+            st, d = self.request("POST", "/api/auth/mfa/enable",
+                                 {"secret": secret, "code": auth.totp_now(secret)}, opener=op)
+            self.assertEqual(st, 200)
+            st, d = self.request("POST", "/api/ai/chat",
+                                 {"messages": [{"role": "user", "content": "建站"}], "mode": "agent"}, opener=op)
+            tok3 = d["pending"]["token"]
+            st, opt = self.request("POST", "/api/ai/confirm/options", {"token": tok3}, opener=op)
+            self.assertTrue(opt["methods"]["totp"])
+            st, res = self.request("POST", "/api/ai/confirm", {"token": tok3}, opener=op)
+            self.assertEqual(st, 400)
+            self.assertEqual(res.get("code"), "stepup_required")
+            st, res = self.request("POST", "/api/ai/confirm", {"token": tok3, "code": "000000"}, opener=op)
+            self.assertEqual(st, 400)
+            st, res = self.request("POST", "/api/ai/confirm",
+                                   {"token": tok3, "code": auth.totp_now(secret)}, opener=op)
+            self.assertEqual(st, 200)
+            self.assertEqual(res["verified_by"], "totp")
+        finally:
+            ai_module._post = original_post

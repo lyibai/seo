@@ -10,11 +10,18 @@ Provider access mirrors the reference implementation (lyibai/Ip-service,
 ``/chat/completions`` protocol or the Anthropic ``/messages`` protocol, and the
 administrator can override base URL, model and auth style for any preset.
 """
+import hashlib
+import io
 import json
+import os
 import re
+import secrets
 import time
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
+import xml.etree.ElementTree as ET
 
 from db import get_site_by_id, row_to_site
 from stats import build_stats, visits_page
@@ -22,6 +29,9 @@ from stats import build_stats, visits_page
 MAX_TOOL_OUT = 4500
 MAX_ROUNDS = 6
 REQUEST_TIMEOUT = 90
+MAX_UPLOAD_CHARS = 20000
+MAX_PENDING_ACTIONS = 10
+PENDING_TTL = 15 * 60
 
 DEFAULTS = {
     "enabled": "0",
@@ -32,6 +42,8 @@ DEFAULTS = {
     "temperature": "0.3",
     "max_tokens": "",
     "system_prompt": "",
+    "allow_upload": "1",
+    "max_upload_mb": "5",
 }
 
 PROVIDERS = {
@@ -91,8 +103,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "2. 工具返回空数据或 0 时如实说明没有数据，不要用 0 冒充结论。\n"
     "3. 给出简洁结论 + 关键数据支撑 + 可执行的优化建议；必要时使用 Markdown 列表或表格。\n"
     "4. 用户用中文提问就用中文回答，用英文提问就用英文回答。\n"
-    "5. 你只能查询数据，不能修改、删除任何站点或数据；如用户要求修改，请说明需在控制台操作。\n"
-    "6. 不要编造不存在的站点、页面或指标名称。"
+    "5. 在对话模式下你只能聊天、不能调用工具；在 Agent 模式下可以调用查询工具，并可提出站点管理操作（创建站点、修改设置、清空数据），修改类操作必须等待用户在确认卡中确认后才会执行。\n"
+    "6. 不要编造不存在的站点、页面或指标名称。\n"
+    "7. 用户消息中可能带有上传附件的文本内容（用《文件名》标注），请结合附件内容回答问题，不要假装看到了未提供的内容。"
 )
 
 
@@ -145,6 +158,8 @@ def public_config(conn):
         "temperature": _to_float(cfg["temperature"], 0.3),
         "max_tokens": _to_int(cfg["max_tokens"], 0),
         "system_prompt": cfg["system_prompt"],
+        "allow_upload": cfg["allow_upload"] in ("1", "true", "True"),
+        "max_upload_mb": min(20, max(1, _to_int(cfg["max_upload_mb"], 5))),
         "has_key": bool(cfg["api_key"]),
         "api_key_masked": mask_key(cfg["api_key"]),
         "presets": [dict(v, key=k) for k, v in PROVIDERS.items()],
@@ -417,41 +432,188 @@ def run_tool(conn, name, args):
 
 TOOLS_SCHEMA = [_tool_schema(n, d, p, rq) for n, (d, p, rq) in TOOLS.items()]
 
+# Change tools: never executed inside the model loop. Each proposal goes into one
+# pending action card; the user confirms the card once (with TOTP/passkey step-up
+# when configured) and only then are the actions applied.
+WRITE_TOOLS = {
+    "create_site": ("创建站点",
+                    "创建一个新的待接入网站站点，返回站点 ID、令牌与追踪脚本代码。",
+                    {"name": dict(S, description="站点名称"),
+                     "domain": dict(S, description="主域名，例如 example.com"),
+                     "aliases": dict(S, description="别名域名，逗号分隔，可选"),
+                     "timezone": dict(S, description="IANA 时区，如 Asia/Shanghai，可选"),
+                     "track_bots": {"type": "boolean", "description": "是否统计脚本/爬虫流量（服务端日志接入时常用），可选"},
+                     "exclude_paths": dict(S, description="排除路径前缀，逗号分隔，可选")},
+                    ["name", "domain"]),
+    "update_site": ("修改站点设置",
+                    "修改已有站点的名称、别名、时区、采集开关 enabled、脚本流量统计 track_bots、排除路径 exclude_paths、保留天数 retention_days。",
+                    {"site": dict(S, description="站点 ID 或域名"),
+                     "name": dict(S, description="新名称，可选"),
+                     "aliases": dict(S, description="别名域名，逗号分隔，可选"),
+                     "timezone": dict(S, description="IANA 时区，可选"),
+                     "enabled": {"type": "boolean", "description": "是否启用采集，可选"},
+                     "track_bots": {"type": "boolean", "description": "是否统计脚本/爬虫流量，可选"},
+                     "exclude_paths": dict(S, description="排除路径前缀，逗号分隔，可选"),
+                     "retention_days": dict(I, description="数据保留天数 1-1095，可选")},
+                    ["site"]),
+    "clear_site_data": ("清空站点数据",
+                        "清空指定站点的全部访问数据（页面浏览与事件），不可恢复。",
+                        {"site": dict(S, description="站点 ID 或域名")},
+                        ["site"]),
+}
+
+WRITE_TOOLS_SCHEMA = [_tool_schema(n, d, p, rq) for n, (label, d, p, rq) in WRITE_TOOLS.items()]
+AGENT_TOOLS_SCHEMA = TOOLS_SCHEMA + WRITE_TOOLS_SCHEMA
+
 
 def anthropic_tools():
     out = []
-    for t in TOOLS_SCHEMA:
+    for t in AGENT_TOOLS_SCHEMA:
         f = t["function"]
         out.append({"name": f["name"], "description": f["description"],
                     "input_schema": f["parameters"]})
     return out
 
 
+def _write_summary(tool, args):
+    args = args if isinstance(args, dict) else {}
+    if tool == "create_site":
+        bits = [f"创建站点「{args.get('name') or ''}」（{args.get('domain') or ''}）"]
+        if args.get("aliases"):
+            bits.append(f"别名：{args.get('aliases')}")
+        if args.get("track_bots"):
+            bits.append("统计脚本流量")
+        return "；".join(bits)
+    if tool == "update_site":
+        changed = [k for k in ("name", "aliases", "timezone", "enabled", "track_bots",
+                               "exclude_paths", "retention_days") if args.get(k) is not None and args.get(k) != ""]
+        target = args.get("site") or ""
+        if not changed:
+            return f"修改站点 {target}"
+        detail = "，".join(f"{k}={args.get(k)}" for k in changed)
+        return f"修改站点 {target}：{detail}"
+    if tool == "clear_site_data":
+        return f"清空站点 {args.get('site') or ''} 的全部访问数据（不可恢复）"
+    return f"{tool} {json.dumps(args, ensure_ascii=False)[:120]}"
+
+
+class ChatSession:
+    """Collects tool calls / proposed changes for one chat turn."""
+
+    def __init__(self):
+        self.calls = []
+        self.actions = []
+
+    def run_tool(self, conn, name, args):
+        if name in WRITE_TOOLS:
+            if len(self.actions) >= MAX_PENDING_ACTIONS:
+                self.calls.append({"tool": name, "label": WRITE_TOOLS[name][0], "status": "error"})
+                return {"error": "too_many_changes_in_one_reply"}
+            args = args if isinstance(args, dict) else {}
+            label = WRITE_TOOLS[name][0]
+            self.actions.append({"tool": name, "label": label, "args": args,
+                                 "summary": _write_summary(name, args)})
+            self.calls.append({"tool": name, "label": label, "status": "pending"})
+            return {"status": "pending_confirmation",
+                    "note": "已加入待确认操作卡，用户确认后才会真正执行；请继续回复并告知用户待确认内容"}
+        return _safe_tool(conn, name, args, self.calls)
+
+
+# --------------------------------------------------------------------------- pending action cards
+
+def _token_hash(token):
+    return hashlib.sha256(("seo-ai-pending|" + str(token or "")).encode("utf-8")).hexdigest()
+
+
+def create_pending(conn, user_id, actions):
+    token = secrets.token_urlsafe(24)
+    now = int(time.time())
+    conn.execute("DELETE FROM ai_pending WHERE created_at < ?", (now - PENDING_TTL,))
+    conn.execute(
+        "INSERT INTO ai_pending(token_hash, user_id, created_at, actions) VALUES(?,?,?,?)",
+        (_token_hash(token), user_id, now, json.dumps(actions, ensure_ascii=False)),
+    )
+    conn.commit()
+    return token
+
+
+def _pending_row(conn, token, user_id):
+    row = conn.execute(
+        "SELECT user_id, created_at, actions FROM ai_pending WHERE token_hash=?",
+        (_token_hash(token),),
+    ).fetchone()
+    if not row or row["user_id"] != user_id or row["created_at"] < time.time() - PENDING_TTL:
+        return None
+    return row
+
+
+def peek_pending(conn, token, user_id):
+    return _pending_row(conn, token, user_id) is not None
+
+
+def take_pending(conn, token, user_id):
+    row = _pending_row(conn, token, user_id)
+    if not row:
+        return None
+    cur = conn.execute("DELETE FROM ai_pending WHERE token_hash=? AND user_id=?",
+                       (_token_hash(token), user_id))
+    conn.commit()
+    if cur.rowcount != 1:
+        return None
+    try:
+        return json.loads(row["actions"])
+    except Exception:
+        return None
+
+
 # --------------------------------------------------------------------------- chat loop
 
-def _build_convo(cfg, messages, site_hint=None):
+def _build_convo(cfg, messages, site_hint=None, mode="agent"):
     sys_prompt = (cfg.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
     if site_hint:
         sys_prompt += f"\n\n当前界面上下文：用户正在查看 {site_hint}。如未明确指定站点，优先围绕它回答。"
+    if mode == "chat":
+        sys_prompt += ("\n\n当前是「对话」模式：不要调用任何工具，基于已有知识和用户在消息中提供的内容回答；"
+                       "如果问题需要实时站点统计数据，请提示用户切换到 Agent 模式。")
+    else:
+        sys_prompt += ("\n\n当前是「Agent」模式：可以自动调用查询工具获取真实数据；"
+                       "需要创建、修改或清空站点时，直接调用对应管理工具，系统会生成待确认操作卡，"
+                       "由用户点击确认后才执行。请在回复中清楚列出提议的操作。")
     clean = []
     for m in (messages or [])[-24:]:
         if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
-            clean.append({"role": m["role"], "content": m["content"][:8000]})
+            clean.append({"role": m["role"], "content": m["content"][:30000]})
     return sys_prompt, clean
 
 
-def run_chat(conn, cfg, messages, site_hint=None, max_rounds=MAX_ROUNDS):
-    """Run one chat turn with the read-only tool loop. Returns (reply, usage, calls)."""
+def run_chat(conn, cfg, messages, site_hint=None, max_rounds=MAX_ROUNDS, mode="agent", user_id=None):
+    """Run one chat turn.
+
+    mode="chat": no tools. mode="agent": read tools run immediately, change tools
+    become a pending action card (requires confirmation). Returns
+    ``(reply, usage, calls, pending)``.
+    """
     protocol = (PROVIDERS.get(cfg.get("provider")) or PROVIDERS["custom"])["protocol"]
-    sys_prompt, clean = _build_convo(cfg, messages, site_hint)
-    calls = []
+    mode = "chat" if mode == "chat" else "agent"
+    sys_prompt, clean = _build_convo(cfg, messages, site_hint, mode)
+    session = ChatSession()
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     if not clean:
         raise RuntimeError("没有可发送的消息")
-
+    tools_enabled = mode == "agent"
     if protocol == "anthropic":
-        return _run_anthropic(conn, cfg, sys_prompt, clean, calls, usage, max_rounds)
-    return _run_openai(conn, cfg, sys_prompt, clean, calls, usage, max_rounds)
+        reply = _run_anthropic(conn, cfg, sys_prompt, clean, session, usage, max_rounds, tools_enabled)
+    else:
+        reply = _run_openai(conn, cfg, sys_prompt, clean, session, usage, max_rounds, tools_enabled)
+    pending = None
+    if session.actions and user_id is not None:
+        token = create_pending(conn, user_id, session.actions)
+        pending = {
+            "token": token,
+            "actions": [{"tool": a["tool"], "label": a["label"], "summary": a["summary"]}
+                        for a in session.actions],
+        }
+    return reply, usage, session.calls, pending
 
 
 def _add_usage(usage, u):
@@ -461,13 +623,15 @@ def _add_usage(usage, u):
     usage["completion_tokens"] += int(u.get("completion_tokens") or u.get("output_tokens") or 0)
 
 
-def _run_openai(conn, cfg, sys_prompt, clean, calls, usage, max_rounds):
+def _run_openai(conn, cfg, sys_prompt, clean, session, usage, max_rounds, tools_enabled=True):
     url = _chat_url(cfg, "openai")
     convo = [{"role": "system", "content": sys_prompt}] + clean
-    for _ in range(max_rounds):
+    for _ in range(max(1, max_rounds) if tools_enabled else 1):
         payload = {"model": cfg.get("model"), "messages": convo,
-                   "temperature": _to_float(cfg.get("temperature"), 0.3),
-                   "tools": TOOLS_SCHEMA, "tool_choice": "auto"}
+                   "temperature": _to_float(cfg.get("temperature"), 0.3)}
+        if tools_enabled:
+            payload["tools"] = AGENT_TOOLS_SCHEMA
+            payload["tool_choice"] = "auto"
         if _to_int(cfg.get("max_tokens"), 0):
             payload["max_tokens"] = _to_int(cfg.get("max_tokens"), 0)
         data = _post(url, payload, _headers(cfg, "openai"))
@@ -476,9 +640,9 @@ def _run_openai(conn, cfg, sys_prompt, clean, calls, usage, max_rounds):
         if not choices:
             raise RuntimeError("模型未返回任何内容")
         msg = choices[0].get("message") or {}
-        tool_calls = msg.get("tool_calls") or []
+        tool_calls = (msg.get("tool_calls") or []) if tools_enabled else []
         if not tool_calls:
-            return (msg.get("content") or "").strip(), usage, calls
+            return (msg.get("content") or "").strip()
         convo.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tool_calls})
         for tc in tool_calls:
             fn = (tc.get("function") or {})
@@ -488,36 +652,37 @@ def _run_openai(conn, cfg, sys_prompt, clean, calls, usage, max_rounds):
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except Exception:
                 args = {}
-            result = _safe_tool(conn, name, args, calls)
+            result = session.run_tool(conn, name, args)
             convo.append({"role": "tool", "tool_call_id": tc.get("id") or "call_0",
                           "content": _clip(result)})
-    return "（已达到工具调用上限，请把问题拆得更具体一些）", usage, calls
+    return "（已达到工具调用上限，请把问题拆得更具体一些）"
 
 
-def _run_anthropic(conn, cfg, sys_prompt, clean, calls, usage, max_rounds):
+def _run_anthropic(conn, cfg, sys_prompt, clean, session, usage, max_rounds, tools_enabled=True):
     url = _chat_url(cfg, "anthropic")
     convo = [dict(m) for m in clean]
-    for _ in range(max_rounds):
+    for _ in range(max(1, max_rounds) if tools_enabled else 1):
         payload = {"model": cfg.get("model"), "max_tokens": _to_int(cfg.get("max_tokens"), 1024),
                    "system": sys_prompt, "messages": convo,
-                   "temperature": _to_float(cfg.get("temperature"), 0.3),
-                   "tools": anthropic_tools()}
+                   "temperature": _to_float(cfg.get("temperature"), 0.3)}
+        if tools_enabled:
+            payload["tools"] = anthropic_tools()
         data = _post(url, payload, _headers(cfg, "anthropic"))
         _add_usage(usage, data.get("usage"))
         blocks = data.get("content") or []
-        tool_uses = [b for b in blocks if b.get("type") == "tool_use"]
+        tool_uses = [b for b in blocks if b.get("type") == "tool_use"] if tools_enabled else []
         text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
         if not tool_uses:
-            return text, usage, calls
+            return text
         convo.append({"role": "assistant", "content": blocks})
         results = []
         for tu in tool_uses:
             args = tu.get("input") if isinstance(tu.get("input"), dict) else {}
-            result = _safe_tool(conn, tu.get("name") or "", args, calls)
+            result = session.run_tool(conn, tu.get("name") or "", args)
             results.append({"type": "tool_result", "tool_use_id": tu.get("id") or "toolu_0",
                             "content": _clip(result)})
         convo.append({"role": "user", "content": results})
-    return "（已达到工具调用上限，请把问题拆得更具体一些）", usage, calls
+    return "（已达到工具调用上限，请把问题拆得更具体一些）"
 
 
 def _safe_tool(conn, name, args, calls):
@@ -557,3 +722,169 @@ def test_connection(cfg):
         choices = data.get("choices") or []
         reply = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
     return {"ok": True, "model": cfg.get("model"), "reply": reply[:200]}
+
+
+# --------------------------------------------------------------------------- upload extraction
+
+TEXT_EXTS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml",
+             ".html", ".htm", ".js", ".css", ".py", ".sql", ".ini", ".conf", ".toml"}
+
+
+def _decode_text(raw):
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", "ignore")
+
+
+def _extract_xlsx(raw):
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except Exception:
+        raise ValueError("无法解析 Excel 文件，请确认上传的是有效的 .xlsx 文件")
+    shared = []
+    try:
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root.findall(ns + "si"):
+                shared.append("".join(t.text or "" for t in si.iter(ns + "t")))
+    except Exception:
+        pass
+    sheets = sorted(n for n in zf.namelist()
+                    if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+    if not sheets:
+        raise ValueError("Excel 文件中没有可读取的工作表")
+    lines, total = [], 0
+    for idx, sheet in enumerate(sheets[:3]):
+        try:
+            root = ET.fromstring(zf.read(sheet))
+        except Exception:
+            continue
+        lines.append(f"## 工作表 {idx + 1}")
+        rows = 0
+        for row in root.iter(ns + "row"):
+            vals = []
+            for c in row.findall(ns + "c"):
+                ctype = c.get("t")
+                if ctype == "inlineStr":
+                    val = "".join(t.text or "" for t in c.iter(ns + "t"))
+                else:
+                    v = c.find(ns + "v")
+                    if v is None:
+                        val = ""
+                    elif ctype == "s":
+                        try:
+                            val = shared[int(v.text)]
+                        except Exception:
+                            val = ""
+                    elif ctype == "b":
+                        val = "TRUE" if v.text == "1" else "FALSE"
+                    else:
+                        val = v.text or ""
+                vals.append(str(val).replace("\n", " "))
+            line = "\t".join(vals).rstrip()
+            if line:
+                lines.append(line)
+                rows += 1
+                total += len(line)
+            if rows >= 300 or total > MAX_UPLOAD_CHARS:
+                break
+        if total > MAX_UPLOAD_CHARS:
+            break
+    return "\n".join(lines)
+
+
+def _extract_docx(raw):
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        xml = zf.read("word/document.xml")
+    except Exception:
+        raise ValueError("无法解析 Word 文件，请确认上传的是有效的 .docx 文件")
+    try:
+        root = ET.fromstring(xml)
+    except Exception:
+        raise ValueError("Word 文件内容损坏，无法解析")
+    paras = []
+    for p in root.iter(ns + "p"):
+        txt = "".join(t.text or "" for t in p.iter(ns + "t"))
+        if txt.strip():
+            paras.append(txt)
+    return "\n".join(paras)
+
+
+def _pdf_unescape(raw):
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == 92 and i + 1 < len(raw):  # backslash
+            nxt = raw[i + 1]
+            mapping = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+            if nxt in mapping:
+                out.append(mapping[nxt]); i += 2; continue
+            if 48 <= nxt <= 55:  # octal
+                oct_digits = raw[i + 1:i + 4]
+                m = re.match(rb"[0-7]{1,3}", oct_digits)
+                if m:
+                    out.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                    continue
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return bytes(out)
+
+
+def _extract_pdf(raw):
+    if not raw.startswith(b"%PDF"):
+        raise ValueError("无法解析 PDF 文件，请确认上传的是有效的 PDF")
+    chunks = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.S):
+        data = m.group(1)
+        try:
+            data = zlib.decompress(data)
+        except Exception:
+            pass
+        if b"Tj" not in data and b"TJ" not in data:
+            continue
+        for tm in re.finditer(rb"\((?:\\.|[^\\()])*\)\s*Tj|\[(?:[^\[\]]|\\.)*\]\s*TJ", data):
+            parts = re.findall(rb"\(((?:\\.|[^\\()])*)\)", tm.group(0))
+            if not parts:
+                continue
+            line = "".join(_pdf_unescape(p).decode("latin-1", "ignore") for p in parts)
+            if line.strip():
+                chunks.append(line)
+    text = "\n".join(chunks)
+    if len(text.strip()) < 5:
+        raise ValueError("未能从 PDF 中提取到文本（可能是扫描件或加密 PDF），请转为文本后再上传")
+    return text
+
+
+def extract_upload(filename, raw):
+    """Extract readable text from an uploaded document (stdlib only)."""
+    name = (filename or "attachment").strip()[:200]
+    ext = os.path.splitext(name)[1].lower()
+    if ext in (".xlsx", ".xlsm"):
+        text = _extract_xlsx(raw)
+    elif ext == ".docx":
+        text = _extract_docx(raw)
+    elif ext == ".pdf":
+        text = _extract_pdf(raw)
+    elif ext in TEXT_EXTS or not ext:
+        text = _decode_text(raw)
+    else:
+        raise ValueError("不支持的文件类型，请上传 txt / md / csv / tsv / json / log / xlsx / docx / pdf 文件")
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        raise ValueError("文件中没有可读取的文本内容")
+    truncated = len(text) > MAX_UPLOAD_CHARS
+    if truncated:
+        text = text[:MAX_UPLOAD_CHARS] + "\n…(已截断)"
+    return {"filename": name, "kind": ext.lstrip(".") or "text",
+            "chars": len(text), "truncated": truncated, "content": text}

@@ -122,3 +122,30 @@ export function passkeyLogin() {
 export function passkeyMfaVerify() {
   return getAssertion('/api/auth/passkeys/mfa/options', '/api/auth/passkeys/mfa/verify')
 }
+
+/** Step-up confirmation for an AI pending action card using a passkey. */
+export async function confirmWithPasskey(token) {
+  if (!passkeySupported()) throw new Error('当前浏览器不支持通行密钥')
+  const opt = await api.post('/api/ai/confirm/options', { token, passkey: true })
+  if (!opt.passkey) throw new Error('当前账号尚未添加通行密钥')
+  const pk = opt.passkey
+  const publicKey = {
+    challenge: b64urlToBuf(pk.challenge),
+    rpId: pk.rpId,
+    timeout: pk.timeout || 60000,
+    userVerification: pk.userVerification || 'preferred',
+    allowCredentials: (pk.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64urlToBuf(c.id),
+      transports: c.transports ? normalizeTransports(c.transports) : undefined,
+    })),
+  }
+  let cred
+  try {
+    cred = await navigator.credentials.get({ publicKey })
+  } catch (e) {
+    throw credentialError(e, '通行密钥确认失败')
+  }
+  if (!cred) throw new Error('未获取到通行密钥')
+  return api.post('/api/ai/confirm', { token, credential: serializeAssertion(cred) })
+}

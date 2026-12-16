@@ -628,6 +628,14 @@ def api_ai_config_put(ctx):
             updates["max_tokens"] = ""
     if "system_prompt" in body:
         updates["system_prompt"] = str(body.get("system_prompt") or "")[:4000]
+    if "allow_upload" in body:
+        updates["allow_upload"] = "1" if body.get("allow_upload") else "0"
+    if "max_upload_mb" in body:
+        try:
+            mb = max(1, min(20, int(body.get("max_upload_mb") or 5)))
+        except Exception:
+            mb = 5
+        updates["max_upload_mb"] = str(mb)
     if "clear_key" in body and body.get("clear_key"):
         updates["api_key"] = ""
     ai_module.save_settings(conn, updates)
@@ -661,6 +669,7 @@ def api_ai_chat(ctx):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ApiError(400, "请提供对话消息", "no_messages")
+    mode = "chat" if body.get("mode") == "chat" else "agent"
     site_hint = ""
     site_param = body.get("site")
     if site_param and site_param != "all":
@@ -668,13 +677,249 @@ def api_ai_chat(ctx):
         if site:
             site_hint = f"站点「{site['name']}」（ID {site['id']}，域名 {site['domain']}）"
     try:
-        reply, usage, calls = ai_module.run_chat(conn, cfg, messages, site_hint=site_hint)
+        reply, usage, calls, pending = ai_module.run_chat(
+            conn, cfg, messages, site_hint=site_hint, mode=mode, user_id=ctx["user"]["id"]
+        )
     except RuntimeError as e:
         raise ApiError(502, str(e), "ai_upstream_error")
     audit(conn, "ai_chat", ctx["user"]["username"],
-          f"model={cfg.get('model')} calls={len(calls)}")
+          f"model={cfg.get('model')} mode={mode} calls={len(calls)} pending={bool(pending)}")
     conn.commit()
-    return {"reply": reply, "calls": calls, "usage": usage, "model": cfg.get("model")}
+    return {"reply": reply, "calls": calls, "usage": usage,
+            "model": cfg.get("model"), "mode": mode, "pending": pending}
+
+
+@route("POST", r"/api/ai/upload")
+def api_ai_upload(ctx):
+    conn = ctx["conn"]
+    cfg = ai_module.get_settings(conn)
+    if cfg.get("allow_upload") not in ("1", "true", "True"):
+        raise ApiError(403, "文件上传已关闭，请在「设置 → AI 助手」中开启", "upload_disabled")
+    body = ctx["json"]()
+    name = clean_text(body.get("name"), 200) or "attachment.txt"
+    raw_b64 = str(body.get("data") or "")
+    if not raw_b64:
+        raise ApiError(400, "文件内容为空", "empty_file")
+    if "," in raw_b64 and raw_b64[:40].startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(raw_b64, validate=False)
+    except Exception:
+        raise ApiError(400, "文件编码无效", "invalid_file")
+    max_mb = ai_module.public_config(conn)["max_upload_mb"]
+    if len(raw) > max_mb * 1024 * 1024:
+        raise ApiError(413, f"文件超过大小上限（{max_mb} MB）", "file_too_large")
+    try:
+        res = ai_module.extract_upload(name, raw)
+    except ValueError as e:
+        raise ApiError(400, str(e), "unsupported_file")
+    audit(conn, "ai_upload", ctx["user"]["username"], f"{res['filename']} {len(raw)}B")
+    conn.commit()
+    return res
+
+
+def _ai_find_site(conn, ref):
+    ref = clean_text(ref, 200)
+    if not ref:
+        return None
+    site = get_site_by_id(conn, ref)
+    if site:
+        return site
+    row = conn.execute("SELECT * FROM sites WHERE domain=? OR name=?", (normalize_host(ref), ref)).fetchone()
+    return row_to_site(row) if row else None
+
+
+def _ai_apply_action(conn, ctx, act):
+    tool = act.get("tool")
+    args = act.get("args") if isinstance(act.get("args"), dict) else {}
+    label = act.get("label") or tool
+    base = {"tool": tool, "label": label, "summary": act.get("summary") or ""}
+    user = ctx["user"]
+    try:
+        if tool == "create_site":
+            body = {k: args.get(k) for k in ("name", "domain", "aliases", "timezone")
+                    if args.get(k) not in (None, "")}
+            settings = {}
+            if args.get("track_bots") is not None:
+                settings["track_bots"] = bool(args.get("track_bots"))
+            if args.get("exclude_paths"):
+                settings["exclude_paths"] = [x.strip() for x in str(args["exclude_paths"]).split(",") if x.strip()][:30]
+            if settings:
+                body["settings"] = settings
+            data = _validate_site_payload(body)
+            if conn.execute("SELECT 1 FROM sites WHERE domain=?", (data["domain"],)).fetchone():
+                raise ApiError(409, "该主域名已存在站点", "duplicate_domain")
+            now = now_ts()
+            sid = new_site_id(conn)
+            tok = new_site_token()
+            conn.execute(
+                """INSERT INTO sites(id, name, domain, aliases, token, timezone, created_at, updated_at, archived, settings)
+                   VALUES(?,?,?,?,?,?,?,?,0,?)""",
+                (sid, data["name"], data["domain"], data.get("aliases", ""), tok,
+                 data.get("timezone", "Asia/Shanghai"), now, now, data.get("settings", "{}")),
+            )
+            audit(conn, "create_site", user["username"], f"{sid} {data['domain']} (ai)")
+            public = os.environ.get("SEO_PUBLIC_URL") or "https://seo.lyb-world.com"
+            return {**base, "ok": True, "result": {
+                "site_id": sid, "name": data["name"], "domain": data["domain"], "token": tok,
+                "snippet": f'<script defer src="{public}/t.js" data-site="{tok}"></script>',
+            }}
+        if tool == "update_site":
+            site = _ai_find_site(conn, args.get("site"))
+            if not site:
+                raise ApiError(404, f"站点不存在：{args.get('site')}", "not_found")
+            body = {}
+            for k in ("name", "aliases", "timezone"):
+                if args.get(k) not in (None, ""):
+                    body[k] = args.get(k)
+            settings = dict(site.get("settings") or {})
+            changed_settings = False
+            if args.get("enabled") is not None:
+                settings["enabled"] = bool(args.get("enabled"))
+                changed_settings = True
+            if args.get("track_bots") is not None:
+                settings["track_bots"] = bool(args.get("track_bots"))
+                changed_settings = True
+            if args.get("exclude_paths") not in (None, ""):
+                settings["exclude_paths"] = [x.strip() for x in str(args["exclude_paths"]).split(",") if x.strip()][:30]
+                changed_settings = True
+            if args.get("retention_days") is not None:
+                try:
+                    settings["retention_days"] = max(1, min(1095, int(args.get("retention_days"))))
+                except Exception:
+                    raise ApiError(400, "retention_days 必须是 1-1095 的整数", "invalid_retention")
+                changed_settings = True
+            if changed_settings:
+                body["settings"] = settings
+            if not body:
+                raise ApiError(400, "没有可更新的字段", "empty_update")
+            data = _validate_site_payload(body, partial=True)
+            if not data:
+                raise ApiError(400, "没有可更新的字段", "empty_update")
+            if "domain" in data:
+                dup = conn.execute("SELECT 1 FROM sites WHERE domain=? AND id!=?",
+                                   (data["domain"], site["id"])).fetchone()
+                if dup:
+                    raise ApiError(409, "该主域名已被其他站点使用", "duplicate_domain")
+            data["updated_at"] = now_ts()
+            cols = ", ".join(f"{k}=?" for k in data)
+            conn.execute(f"UPDATE sites SET {cols} WHERE id=?", list(data.values()) + [site["id"]])
+            audit(conn, "update_site", user["username"], f"{site['id']} (ai)")
+            updated = get_site_by_id(conn, site["id"])
+            return {**base, "ok": True, "result": {
+                "site_id": updated["id"], "name": updated["name"], "domain": updated["domain"],
+                "aliases": updated["aliases"], "timezone": updated["timezone"], "settings": updated["settings"],
+            }}
+        if tool == "clear_site_data":
+            site = _ai_find_site(conn, args.get("site"))
+            if not site:
+                raise ApiError(404, f"站点不存在：{args.get('site')}", "not_found")
+            pv = conn.execute("DELETE FROM pageviews WHERE site_id=?", (site["id"],)).rowcount
+            ev = conn.execute("DELETE FROM events WHERE site_id=?", (site["id"],)).rowcount
+            audit(conn, "clear_site", user["username"], f"{site['id']} pv={pv} ev={ev} (ai)")
+            return {**base, "ok": True, "result": {
+                "site_id": site["id"], "name": site["name"],
+                "deleted_pageviews": pv, "deleted_events": ev,
+            }}
+        raise ApiError(400, "不支持的操作", "unsupported_action")
+    except ApiError as e:
+        return {**base, "ok": False, "error": e.message}
+    except Exception as e:  # noqa: BLE001
+        return {**base, "ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+@route("POST", r"/api/ai/confirm/options")
+def api_ai_confirm_options(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    uid = ctx["user"]["id"]
+    token = str(body.get("token") or "")
+    if not ai_module.peek_pending(conn, token, uid):
+        raise ApiError(404, "操作已过期或不存在，请重新让 AI 生成", "action_expired")
+    row = conn.execute("SELECT totp_enabled FROM users WHERE id=?", (uid,)).fetchone()
+    pks = conn.execute(
+        "SELECT credential_id, transports FROM passkeys WHERE user_id=? ORDER BY id", (uid,)
+    ).fetchall()
+    methods = {"totp": bool(row and row["totp_enabled"]), "passkey": bool(pks)}
+    out = {"methods": methods}
+    if pks and body.get("passkey"):
+        origin, rp_id = _rp_context(ctx)
+        challenge = webauthn.challenges.issue("confirm", user_id=uid, origin=origin, rp_id=rp_id)
+        allow = []
+        for r in pks:
+            item = {"type": "public-key", "id": r["credential_id"]}
+            transports = [t for t in (r["transports"] or "").split(",") if t]
+            if transports:
+                item["transports"] = transports
+            allow.append(item)
+        out["passkey"] = {
+            "challenge": challenge, "rpId": rp_id, "timeout": 60000,
+            "userVerification": "preferred", "allowCredentials": allow,
+        }
+    return out
+
+
+@route("POST", r"/api/ai/confirm")
+def api_ai_confirm(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    uid = ctx["user"]["id"]
+    token = str(body.get("token") or "")
+    if not ai_module.peek_pending(conn, token, uid):
+        raise ApiError(404, "操作已过期或不存在，请重新让 AI 生成", "action_expired")
+    urow = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    has_totp = bool(urow and urow["totp_enabled"])
+    has_pk = bool(conn.execute("SELECT 1 FROM passkeys WHERE user_id=?", (uid,)).fetchone())
+    proof = "none"
+    code = str(body.get("code") or "").strip()
+    if has_totp and code:
+        if verify_totp(urow["totp_secret"], code):
+            proof = "totp"
+        elif use_recovery_code(conn, uid, code):
+            proof = "recovery_code"
+        else:
+            raise ApiError(400, "验证码不正确", "bad_code")
+    elif has_pk and isinstance(body.get("credential"), dict):
+        cred = body["credential"]
+        try:
+            client = webauthn.read_client_data(cred)
+        except ValueError as e:
+            raise ApiError(400, str(e), "invalid_passkey")
+        challenge = str(client.get("challenge") or "")
+        rec = webauthn.challenges.consume(challenge, "confirm")
+        if not rec or rec.get("user_id") != uid:
+            raise ApiError(400, "通行密钥确认已超时，请重试", "passkey_expired")
+        pk = conn.execute(
+            "SELECT * FROM passkeys WHERE credential_id=? AND user_id=?", (str(cred.get("id") or ""), uid)
+        ).fetchone()
+        if not pk:
+            raise ApiError(401, "未找到对应的通行密钥", "unknown_passkey")
+        try:
+            res = webauthn.verify_assertion(cred, rec["origin"], rec["rp_id"], dict(pk), challenge)
+        except ValueError as e:
+            raise ApiError(400, str(e), "invalid_passkey")
+        conn.execute(
+            "UPDATE passkeys SET sign_count=?, last_used_at=? WHERE id=?",
+            (res["sign_count"], now_ts(), pk["id"]),
+        )
+        proof = "passkey"
+    elif has_totp or has_pk:
+        raise ApiError(400, "确认该操作需要验证身份：请输入动态验证码或使用通行密钥", "stepup_required")
+    actions = ai_module.take_pending(conn, token, uid)
+    if actions is None:
+        raise ApiError(404, "操作已过期或不存在，请重新让 AI 生成", "action_expired")
+    results = [_ai_apply_action(conn, ctx, act) for act in actions]
+    audit(conn, "ai_actions_confirmed", ctx["user"]["username"],
+          f"{sum(1 for r in results if r.get('ok'))}/{len(results)} ok via {proof}")
+    conn.commit()
+    return {"results": results, "verified_by": proof}
+
+
+@route("POST", r"/api/ai/cancel")
+def api_ai_cancel(ctx):
+    body = ctx["json"]()
+    ai_module.take_pending(ctx["conn"], str(body.get("token") or ""), ctx["user"]["id"])
+    return {"ok": True}
 
 
 @route("GET", r"/api/sites")
@@ -1215,9 +1460,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._handle("DELETE")
 
-    def _read_body(self):
+    def _read_body(self, limit=None):
+        limit = limit or MAX_PAYLOAD
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_PAYLOAD:
+        if length > limit:
             raise ApiError(413, "请求体过大", "too_large")
         if length <= 0:
             return b""
@@ -1288,6 +1534,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "接口不存在", "not_found")
             _, auth_required, fn, mo = matched
 
+            body_limit = 16 * 1024 * 1024 if path == "/api/ai/upload" else MAX_PAYLOAD
+
             # CSRF guard for cookie-authenticated write operations
             if auth_required and method in ("POST", "PATCH", "PUT", "DELETE"):
                 origin = get_header(self.headers, "Origin", "")
@@ -1296,10 +1544,10 @@ class Handler(BaseHTTPRequestHandler):
                     if normalize_host(origin) != normalize_host(host):
                         raise ApiError(403, "跨站请求被拒绝", "csrf")
                 if not ctx["body"] and int(self.headers.get("Content-Length") or 0) > 0:
-                    ctx["body"] = self._read_body()
+                    ctx["body"] = self._read_body(body_limit)
 
             if not ctx["body"] and method in ("POST", "PATCH", "PUT") and path != "/api/auth/logout":
-                ctx["body"] = self._read_body()
+                ctx["body"] = self._read_body(body_limit)
 
             if auth_required and not user:
                 raise ApiError(401, "请先登录", "unauthorized")

@@ -203,6 +203,19 @@
               <label class="field-label">系统提示词（可选，留空使用内置数据分析提示词）</label>
               <textarea v-model="ai.system_prompt" class="field-input" rows="3" placeholder="例如：回答时优先使用简体中文，给出简洁结论与优化建议"></textarea>
             </div>
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label">文件上传</label>
+                <div class="flex gap-8" style="align-items: center; padding-top: 4px">
+                  <MSwitch v-model="ai.allow_upload" />
+                  <span class="text-sm">允许在 AI 对话中上传文档（txt / csv / json / log / xlsx / docx / pdf 等）</span>
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label">单个文件大小上限（MB，1–20）</label>
+                <input v-model="ai.max_upload_mb" class="field-input" inputmode="numeric" placeholder="5" />
+              </div>
+            </div>
             <div v-if="aiError" class="login-error" style="margin: 0">{{ aiError }}</div>
             <div v-if="aiTest" class="text-sm" :style="{ color: aiTest.ok ? 'var(--down)' : 'var(--up)' }">
               {{ aiTest.ok ? `连接成功，模型 ${aiTest.model} 回复：${aiTest.reply}` : `连接失败：${aiTest.error}` }}
@@ -280,7 +293,8 @@ const qrSvg = computed(() => {
 
 const ai = reactive({
   enabled: false, provider: 'deepseek', base_url: '', model: '', api_key: '',
-  has_key: false, api_key_masked: '', temperature: '', max_tokens: '', system_prompt: '', presets: [],
+  has_key: false, api_key_masked: '', temperature: '', max_tokens: '', system_prompt: '',
+  allow_upload: true, max_upload_mb: '5', presets: [],
 })
 const aiError = ref('')
 const aiSaving = ref(false)
@@ -480,6 +494,8 @@ async function loadAi() {
     ai.api_key = ''
     ai.temperature = String(d.temperature ?? 0.3)
     ai.max_tokens = d.max_tokens ? String(d.max_tokens) : ''
+    ai.allow_upload = d.allow_upload !== false
+    ai.max_upload_mb = String(d.max_upload_mb || 5)
   } catch (e) {
     aiError.value = e.message || '加载配置失败'
   }
@@ -494,6 +510,8 @@ function aiPayload() {
     temperature: ai.temperature === '' ? 0.3 : Number(ai.temperature),
     max_tokens: ai.max_tokens === '' ? 0 : Number(ai.max_tokens),
     system_prompt: ai.system_prompt,
+    allow_upload: !!ai.allow_upload,
+    max_upload_mb: ai.max_upload_mb === '' ? 5 : Number(ai.max_upload_mb),
   }
   if (ai.api_key.trim()) payload.api_key = ai.api_key.trim()
   return payload
