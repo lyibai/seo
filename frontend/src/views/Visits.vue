@@ -1,0 +1,251 @@
+<template>
+  <div>
+    <div class="page-head">
+      <div>
+        <div class="page-title">访问明细</div>
+        <div class="page-sub">逐条查看页面浏览记录，支持按站点、真人/机器人、关键词筛选与导出 CSV</div>
+      </div>
+      <div class="head-actions">
+        <MButton :disabled="siteId === 'all'" label="导出 CSV" @click="exportCsv" />
+        <MButton v-if="siteId !== 'all'" color="danger" variant="outlined" label="清空本站数据" @click="openClear" />
+      </div>
+    </div>
+
+    <div class="card" style="padding: 14px 16px; margin-bottom: 14px">
+      <div class="filter-bar">
+        <div style="width: 160px"><MSelect :model-value="siteId" :options="siteOptions" @update:model-value="onSite" fluid /></div>
+        <div style="width: 112px"><MSelect v-model="preset" :options="presetOptions" fluid /></div>
+        <template v-if="preset === 'custom'">
+          <input v-model="customFrom" type="date" class="date-input" />
+          <span class="muted">至</span>
+          <input v-model="customTo" type="date" class="date-input" :max="todayStr" />
+        </template>
+        <div style="width: 118px">
+          <MSelect v-model="bot" :options="botOptions" fluid />
+        </div>
+        <div style="flex: 1; min-width: 180px">
+          <MInput v-model="q" placeholder="搜索路径 / IP / 来源 / 浏览器…" clearable fluid @keyup.enter="search" />
+        </div>
+        <MButton type="primary" label="查询" @click="search" />
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="table-wrap">
+        <table v-if="items.length" class="data">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th v-if="siteId === 'all'">站点</th>
+              <th>访客 IP</th>
+              <th>页面路径</th>
+              <th>来源</th>
+              <th>地区</th>
+              <th>设备 / 系统 / 浏览器</th>
+              <th>标记</th>
+              <th class="num">停留</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, i) in items" :key="i">
+              <td class="text-sm mono" style="white-space: nowrap">{{ fmtDateTime(r.ts, true) }}</td>
+              <td v-if="siteId === 'all'" class="text-sm">{{ r.site_name }}</td>
+              <td class="mono" style="white-space: nowrap">
+                {{ showFullIp ? r.ip : r.ip_masked }}
+              </td>
+              <td>
+                <div class="path-cell" style="max-width: 300px">
+                  <span class="path-main" :title="r.path">{{ r.path }}</span>
+                  <span v-if="r.title" class="path-sub" :title="r.title">{{ r.title }}</span>
+                </div>
+              </td>
+              <td class="text-sm">
+                <span class="tag">{{ channelLabel(r.channel) }}</span>
+                <div v-if="r.ref_host" class="muted" style="font-size: 11px; margin-top: 2px">{{ r.ref_host }}</div>
+              </td>
+              <td class="text-sm" style="white-space: nowrap">{{ r.country ? `${flagEmoji(r.country)} ${countryName(r.country)}` : '—' }}<span v-if="r.city" class="muted"> · {{ r.city }}</span></td>
+              <td class="text-sm">{{ deviceLabel(r.device) }} · {{ r.os }} · {{ r.browser }}</td>
+              <td>
+                <div class="flex gap-8 wrap">
+                  <span v-if="r.is_new" class="tag green">新访客</span>
+                  <span v-if="r.is_bot" class="tag red">机器人</span>
+                  <span v-if="r.utm_source" class="tag blue">{{ r.utm_source }}</span>
+                </div>
+              </td>
+              <td class="num text-sm">{{ r.duration_ms ? fmtDuration(r.duration_ms / 1000) : '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else-if="!loading" class="empty-block" style="padding: 50px 16px">
+          <Icon name="visits" :size="30" />
+          <div class="empty-title">没有符合条件的访问记录</div>
+          <div class="empty-desc">尝试扩大时间范围、切换为「全部」访问或清空搜索关键词。</div>
+        </div>
+        <div v-else class="loading-block">正在加载…</div>
+      </div>
+      <div v-if="total > 0" class="flex" style="padding: 12px 16px; justify-content: space-between; border-top: 1px solid var(--border); flex-wrap: wrap; gap: 10px">
+        <div class="flex gap-8 text-sm muted">
+          <span>共 {{ fmtNum(total) }} 条</span>
+          <button class="icon-btn" :title="showFullIp ? '隐藏完整 IP' : '显示完整 IP'" @click="showFullIp = !showFullIp" style="width: 26px; height: 26px">
+            <Icon :name="showFullIp ? 'eyeoff' : 'eye'" :size="14" />
+          </button>
+          <span>{{ showFullIp ? '完整 IP 已显示' : 'IP 默认脱敏' }}</span>
+        </div>
+        <MPagination v-model="page" :total-records="total" :rows="rows" @update:model-value="load" />
+      </div>
+    </div>
+
+    <MDialog v-model="clearOpen" title="清空站点数据" :width="440">
+      <div v-if="currentSite">
+        <p>即将清空 <b>{{ currentSite.name }}</b>（{{ currentSite.domain }}）的全部访问记录与事件，操作不可恢复。</p>
+        <p class="text-sm muted mt-8">请输入 <span class="mono">DELETE</span> 以确认：</p>
+        <div class="mt-12"><MInput v-model="confirmText" placeholder="DELETE" fluid /></div>
+      </div>
+      <template #footer>
+        <div class="flex gap-8" style="justify-content: flex-end; width: 100%">
+          <MButton label="取消" @click="clearOpen = false" />
+          <MButton color="danger" type="primary" :disabled="confirmText !== 'DELETE'" :loading="clearing" label="确认清空" @click="doClear" />
+        </div>
+      </template>
+    </MDialog>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { MDialog } from 'morya-ui/dialog'
+import { MInput } from 'morya-ui/input'
+import { MSelect } from 'morya-ui/select'
+import { MPagination } from 'morya-ui/pagination'
+import { MButton } from 'morya-ui/button'
+import { message } from 'morya-ui/message'
+import Icon from '../components/Icon.vue'
+import { api } from '../api'
+import { loadSites, state } from '../store'
+import {
+  channelLabel, countryName, dateInputValue, deviceLabel, flagEmoji, fmtDateTime, fmtDuration, fmtNum, rangeParams,
+} from '../utils'
+
+const route = useRoute()
+const router = useRouter()
+const todayStr = dateInputValue()
+
+const siteId = computed(() => route.query.site || 'all')
+const currentSite = computed(() => state.sites.find((s) => s.id === siteId.value) || null)
+const siteOptions = computed(() => [
+  { label: '全部站点', value: 'all' },
+  ...state.sites.map((s) => ({ label: s.name, value: s.id })),
+])
+const presetOptions = [
+  { label: '今日', value: '1' },
+  { label: '最近 7 天', value: '7' },
+  { label: '最近 30 天', value: '30' },
+  { label: '最近 90 天', value: '90' },
+  { label: '自定义', value: 'custom' },
+]
+const botOptions = [
+  { label: '真人访问', value: 'human' },
+  { label: '仅机器人', value: 'bot' },
+  { label: '全部记录', value: 'all' },
+]
+
+const preset = ref('7')
+const customFrom = ref('')
+const customTo = ref('')
+const bot = ref('human')
+const q = ref('')
+const page = ref(1)
+const rows = 25
+const total = ref(0)
+const items = ref([])
+const loading = ref(false)
+const showFullIp = ref(false)
+const clearOpen = ref(false)
+const clearing = ref(false)
+const confirmText = ref('')
+
+function initCustom() {
+  const end = new Date()
+  const start = new Date(end.getTime() - 6 * 86400000)
+  customFrom.value = dateInputValue(start)
+  customTo.value = dateInputValue(end)
+}
+
+function onSite(v) {
+  router.replace({ query: { ...route.query, site: v === 'all' ? undefined : v } })
+}
+
+function search() {
+  page.value = 1
+  load()
+}
+
+async function load() {
+  if (preset.value === 'custom' && (!customFrom.value || !customTo.value)) return
+  loading.value = true
+  try {
+    const params = {
+      site: siteId.value,
+      ...rangeParams(preset.value, customFrom.value, customTo.value),
+      bot: bot.value,
+      q: q.value.trim(),
+      limit: rows,
+      offset: (page.value - 1) * rows,
+    }
+    const d = await api.get('/api/visits', params)
+    items.value = d.items || []
+    total.value = d.total || 0
+  } catch (e) {
+    message.error(e.message || '加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function exportCsv() {
+  if (siteId.value === 'all') return
+  const params = { type: 'pageviews', ...rangeParams(preset.value, customFrom.value, customTo.value) }
+  window.open(api.rawUrl(`/api/sites/${siteId.value}/export`, params), '_blank')
+}
+
+function openClear() {
+  confirmText.value = ''
+  clearOpen.value = true
+}
+
+async function doClear() {
+  if (confirmText.value !== 'DELETE' || !currentSite.value) return
+  clearing.value = true
+  try {
+    const d = await api.post(`/api/sites/${currentSite.value.id}/clear`, { confirm: 'DELETE' })
+    message.success(`已清空 ${fmtNum(d.deleted_pageviews)} 条浏览记录`)
+    clearOpen.value = false
+    page.value = 1
+    load()
+  } catch (e) {
+    message.error(e.message || '清空失败')
+  } finally {
+    clearing.value = false
+  }
+}
+
+watch([preset, customFrom, customTo, bot], () => {
+  if (preset.value === 'custom' && !customFrom.value) initCustom()
+  page.value = 1
+  load()
+})
+watch(siteId, () => {
+  page.value = 1
+  load()
+})
+
+onMounted(async () => {
+  try {
+    await loadSites(true)
+  } catch (e) {
+    // ignore
+  }
+  load()
+})
+</script>

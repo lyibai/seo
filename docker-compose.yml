@@ -1,0 +1,17 @@
+services:
+  seo-analytics:
+    build: .
+    image: lyb/seo-analytics:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      SEO_DB: /data/analytics.db
+      SEO_SECRET: ${SEO_SECRET:?set SEO_SECRET in .env}
+      SEO_ADMIN_USER: ${SEO_ADMIN_USER:-admin}
+      SEO_ADMIN_PASSWORD: ${SEO_ADMIN_PASSWORD:?set SEO_ADMIN_PASSWORD in .env}
+      SEO_PUBLIC_URL: ${SEO_PUBLIC_URL:-https://seo.lyb-world.com}
+      SEO_RETENTION_DAYS: ${SEO_RETENTION_DAYS:-365}
+      SEO_MAX_ROWS_PER_SITE: ${SEO_MAX_ROWS_PER_SITE:-300000}
+    volumes:
+      - ./data:/data

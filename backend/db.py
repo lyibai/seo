@@ -1,0 +1,250 @@
+"""SQLite storage layer for Lyb Analytics (stdlib only)."""
+import json
+import os
+import secrets
+import sqlite3
+import string
+import time
+
+SCHEMA_VERSION = 2
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=OFF;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ip         TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sites (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    domain     TEXT NOT NULL,
+    aliases    TEXT NOT NULL DEFAULT '',
+    token      TEXT NOT NULL UNIQUE,
+    timezone   TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    archived   INTEGER NOT NULL DEFAULT 0,
+    settings   TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS pageviews (
+    id          TEXT PRIMARY KEY,
+    site_id     TEXT NOT NULL,
+    ts          INTEGER NOT NULL,
+    visitor_id  TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    hostname    TEXT NOT NULL DEFAULT '',
+    referrer    TEXT NOT NULL DEFAULT '',
+    ref_host    TEXT NOT NULL DEFAULT '',
+    channel     TEXT NOT NULL DEFAULT 'Direct',
+    country     TEXT NOT NULL DEFAULT '',
+    region      TEXT NOT NULL DEFAULT '',
+    city        TEXT NOT NULL DEFAULT '',
+    device      TEXT NOT NULL DEFAULT 'desktop',
+    browser     TEXT NOT NULL DEFAULT 'Other',
+    os          TEXT NOT NULL DEFAULT 'Other',
+    screen      TEXT NOT NULL DEFAULT '',
+    lang        TEXT NOT NULL DEFAULT '',
+    utm_source  TEXT NOT NULL DEFAULT '',
+    utm_medium  TEXT NOT NULL DEFAULT '',
+    utm_campaign TEXT NOT NULL DEFAULT '',
+    utm_term    TEXT NOT NULL DEFAULT '',
+    utm_content TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    engaged     INTEGER NOT NULL DEFAULT 0,
+    ip          TEXT NOT NULL DEFAULT '',
+    ua          TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'direct',
+    is_bot      INTEGER NOT NULL DEFAULT 0,
+    is_new      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id    TEXT NOT NULL,
+    ts         INTEGER NOT NULL,
+    visitor_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    path       TEXT NOT NULL DEFAULT '',
+    props      TEXT NOT NULL DEFAULT '',
+    country    TEXT NOT NULL DEFAULT '',
+    device     TEXT NOT NULL DEFAULT '',
+    browser    TEXT NOT NULL DEFAULT '',
+    ip         TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     INTEGER NOT NULL,
+    actor  TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+"""
+
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_pv_site_ts ON pageviews(site_id, ts);
+CREATE INDEX IF NOT EXISTS idx_pv_site_path ON pageviews(site_id, path, ts);
+CREATE INDEX IF NOT EXISTS idx_pv_site_visitor ON pageviews(site_id, visitor_id, ts);
+CREATE INDEX IF NOT EXISTS idx_pv_site_session ON pageviews(site_id, session_id, ts);
+CREATE INDEX IF NOT EXISTS idx_pv_ts ON pageviews(ts);
+CREATE INDEX IF NOT EXISTS idx_ev_site_ts ON events(site_id, ts);
+CREATE INDEX IF NOT EXISTS idx_ev_site_name ON events(site_id, name, ts);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+"""
+
+# Idempotent additive migrations: existing databases are upgraded in place.
+MIGRATIONS = {
+    "pageviews": [
+        ("ip", "TEXT NOT NULL DEFAULT ''"),
+        ("ua", "TEXT NOT NULL DEFAULT ''"),
+        ("source_type", "TEXT NOT NULL DEFAULT 'direct'"),
+        ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_new", "INTEGER NOT NULL DEFAULT 0"),
+    ],
+    "events": [
+        ("ip", "TEXT NOT NULL DEFAULT ''"),
+    ],
+}
+
+SITE_ID_ALPHABET = string.ascii_lowercase + string.digits
+
+
+def default_db_path():
+    return os.environ.get("SEO_DB") or os.path.join(
+        os.environ.get("SEO_DATA_DIR") or os.path.join(os.getcwd(), "data"),
+        "analytics.db",
+    )
+
+
+def connect(path=None):
+    path = path or default_db_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_db(path=None):
+    conn = connect(path)
+    try:
+        conn.executescript(SCHEMA)
+        migrate(conn)
+        conn.executescript(INDEXES)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate(conn):
+    """Add missing columns to pre-existing tables without touching stored rows."""
+    for table, columns in MIGRATIONS.items():
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if not existing:
+            continue
+        for name, ddl in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
+def new_site_id(conn):
+    for _ in range(20):
+        sid = "".join(secrets.choice(SITE_ID_ALPHABET) for _ in range(8))
+        row = conn.execute("SELECT 1 FROM sites WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return sid
+    raise RuntimeError("cannot allocate site id")
+
+
+def new_site_token():
+    return "wa_" + secrets.token_hex(12)
+
+
+def row_to_site(row):
+    if row is None:
+        return None
+    d = dict(row)
+    d["aliases"] = [a.strip() for a in (d.get("aliases") or "").split(",") if a.strip()]
+    try:
+        d["settings"] = json.loads(d.get("settings") or "{}")
+    except Exception:
+        d["settings"] = {}
+    d["archived"] = bool(d.get("archived"))
+    return d
+
+
+def get_site_by_id(conn, site_id):
+    return row_to_site(conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone())
+
+
+def get_site_by_token(conn, token):
+    return row_to_site(conn.execute("SELECT * FROM sites WHERE token=?", (token,)).fetchone())
+
+
+def site_domains(site):
+    """All domains (primary + aliases) a tracker may legitimately be loaded on."""
+    out = []
+    for d in [site.get("domain")] + list(site.get("aliases") or []):
+        if d:
+            out.append(normalize_host(d))
+    return [d for d in out if d]
+
+
+def normalize_host(value):
+    if not value:
+        return ""
+    v = value.strip().lower()
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    v = v.split("/", 1)[0]
+    v = v.split("?", 1)[0]
+    v = v.rsplit("@", 1)[-1]
+    # strip port (keep bracketed ipv6 basic support)
+    if v.startswith("["):
+        v = v.split("]", 1)[0].lstrip("[")
+    elif v.count(":") == 1:
+        v = v.split(":", 1)[0]
+    if v.startswith("www."):
+        v = v[4:]
+    return v.strip(".")
+
+
+def audit(conn, action, actor="", detail=""):
+    try:
+        conn.execute(
+            "INSERT INTO audit_log(ts, actor, action, detail) VALUES(?,?,?,?)",
+            (int(time.time()), actor, action, detail[:1000]),
+        )
+    except Exception:
+        pass

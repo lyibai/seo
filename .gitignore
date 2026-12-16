@@ -1,0 +1,21 @@
+# python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+data/
+.env
+
+# node
+node_modules/
+frontend/dist/
+.vite/
+
+# editor / os
+.DS_Store
+.idea/
+.vscode/
+*.log

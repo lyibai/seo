@@ -1,0 +1,1067 @@
+#!/usr/bin/env python3
+"""Lyb Analytics — self-hosted multi-site web analytics.
+
+Zero-dependency Python 3.9+ backend: SQLite + ThreadingHTTPServer + a prebuilt Vue SPA.
+Run:  python3 backend/app.py serve --host 127.0.0.1 --port 8787 --db data/analytics.db
+"""
+import argparse
+import base64
+import csv
+import gzip
+import io
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import threading
+import sqlite3
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import auth  # noqa: E402
+from auth import (  # noqa: E402
+    LoginLimiter,
+    RateLimiter,
+    SESSION_COOKIE,
+    SESSION_TTL,
+    create_session,
+    delete_session,
+    ensure_admin,
+    get_session_user,
+    hash_password,
+    purge_expired_sessions,
+    verify_password,
+)
+from collector import (  # noqa: E402
+    GeoResolver,
+    MAX_PAYLOAD,
+    build_event,
+    build_pageview,
+    clean_text,
+    client_ip,
+    excluded_by_settings,
+    get_header,
+    now_ts,
+    same_origin_or_allowed,
+)
+from db import (  # noqa: E402
+    audit,
+    connect,
+    default_db_path,
+    get_site_by_id,
+    get_site_by_token,
+    init_db,
+    new_site_id,
+    new_site_token,
+    normalize_host,
+    row_to_site,
+)
+from stats import build_stats, prune_data, resolve_range, site_activity, visits_page  # noqa: E402
+from ua import is_bot  # noqa: E402
+
+VERSION = "1.0.0"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+TRACKER_FILE = os.path.join(BASE_DIR, "tracker.js")
+MAX_EXPORT_ROWS = 100_000
+
+ALLOW_ANY_ORIGIN = os.environ.get("SEO_ALLOW_ANY_ORIGIN", "") in ("1", "true", "yes")
+
+login_limiter = LoginLimiter()
+collect_limiter = RateLimiter(rate=240, burst=80)
+login_limiter_user = LoginLimiter(max_failures=20, window=900)
+
+_geo = None
+
+
+def geo_resolver():
+    global _geo
+    if _geo is None:
+        _geo = GeoResolver()
+    return _geo
+
+
+def get_secret(conn):
+    env_secret = os.environ.get("SEO_SECRET")
+    if env_secret:
+        return env_secret
+    row = conn.execute("SELECT value FROM meta WHERE key='secret'").fetchone()
+    if row:
+        return row["value"]
+    val = secrets.token_urlsafe(32)
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('secret', ?)", (val,))
+    conn.commit()
+    return val
+
+
+class ApiError(Exception):
+    def __init__(self, status, message, code="error"):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+# --------------------------------------------------------------------------- routes
+
+ROUTES = []
+
+
+def route(method, pattern, auth_required=True):
+    def deco(fn):
+        ROUTES.append((method, re.compile("^" + pattern + "$"), auth_required, fn))
+        return fn
+    return deco
+
+
+def query_param(qs, name, default=""):
+    vals = qs.get(name)
+    if not vals:
+        return default
+    return vals[0]
+
+
+@route("GET", r"/api/health", False)
+def api_health(ctx):
+    return {
+        "ok": True,
+        "version": VERSION,
+        "time": now_ts(),
+        "name": "Lyb Analytics",
+    }
+
+
+@route("GET", r"/api/auth/me", False)
+def api_me(ctx):
+    return {"user": ctx["user"]}
+
+
+@route("POST", r"/api/auth/login", False)
+def api_login(ctx):
+    body = ctx["json"]()
+    username = clean_text(body.get("username"), 64)
+    password = str(body.get("password") or "")
+    ip = ctx["ip"]
+    if login_limiter.blocked(ip) or login_limiter_user.blocked(username):
+        raise ApiError(429, "尝试过于频繁，请 15 分钟后再试", "rate_limited")
+    conn = ctx["conn"]
+    row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not row or not verify_password(password, row["password_hash"]):
+        login_limiter.fail(ip)
+        login_limiter_user.fail(username)
+        raise ApiError(401, "用户名或密码错误", "invalid_credentials")
+    login_limiter.reset(ip)
+    login_limiter_user.reset(username)
+    purge_expired_sessions(conn)
+    token = create_session(conn, row["id"], ip, ctx["headers"].get("User-Agent", ""))
+    audit(conn, "login", username, ip)
+    conn.commit()
+    ctx["set_cookie"] = make_cookie(token, ctx["is_https"], SESSION_TTL)
+    return {"user": {"id": row["id"], "username": row["username"]}}
+
+
+@route("POST", r"/api/auth/logout", False)
+def api_logout(ctx):
+    conn = ctx["conn"]
+    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    delete_session(conn, token)
+    ctx["set_cookie"] = make_cookie("", ctx["is_https"], 0)
+    return {"ok": True}
+
+
+@route("POST", r"/api/auth/password")
+def api_change_password(ctx):
+    body = ctx["json"]()
+    current = str(body.get("current_password") or "")
+    new = str(body.get("new_password") or "")
+    if len(new) < 8:
+        raise ApiError(400, "新密码至少 8 位", "weak_password")
+    conn = ctx["conn"]
+    row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
+    if not row or not verify_password(current, row["password_hash"]):
+        raise ApiError(400, "当前密码不正确", "invalid_password")
+    conn.execute(
+        "UPDATE users SET password_hash=?, updated_at=? WHERE id=?",
+        (hash_password(new), now_ts(), row["id"]),
+    )
+    # invalidate other sessions
+    conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
+    conn.commit()
+    audit(conn, "change_password", ctx["user"]["username"])
+    conn.commit()
+    return {"ok": True, "reauth": True}
+
+
+@route("GET", r"/api/sites")
+def api_sites(ctx):
+    conn = ctx["conn"]
+    rows = conn.execute("SELECT * FROM sites ORDER BY created_at ASC").fetchall()
+    since = now_ts() - 7 * 86400
+    out = []
+    for r in rows:
+        s = row_to_site(r)
+        act = site_activity(conn, s["id"], since)
+        s["stats_7d"] = {"pv": act["pv"], "uv": act["uv"]}
+        s["last_hit"] = act["last_ts"]
+        s["active"] = bool(act["last_ts"] and act["last_ts"] > now_ts() - 86400)
+        out.append(s)
+    return {"sites": out}
+
+
+def _validate_site_payload(body, partial=False):
+    out = {}
+    if not partial or "name" in body:
+        name = clean_text(body.get("name"), 80)
+        if not name:
+            raise ApiError(400, "站点名称不能为空", "invalid_name")
+        out["name"] = name
+    if not partial or "domain" in body:
+        domain = normalize_host(body.get("domain") or "")
+        if not domain or not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", domain):
+            raise ApiError(400, "请输入正确的域名，例如 example.com", "invalid_domain")
+        out["domain"] = domain
+    if "aliases" in body or not partial:
+        aliases = body.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [a.strip() for a in aliases.split(",") if a.strip()]
+        clean_aliases = []
+        primary = out.get("domain") or normalize_host(body.get("domain") or "")
+        for a in aliases:
+            h = normalize_host(a)
+            if h and re.fullmatch(r"[a-z0-9.-]+", h) and h != primary:
+                clean_aliases.append(h)
+        out["aliases"] = ",".join(dict.fromkeys(clean_aliases))
+    if "timezone" in body or not partial:
+        tz = clean_text(body.get("timezone"), 64) or "Asia/Shanghai"
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+        except Exception:
+            raise ApiError(400, "无效的时区，例如 Asia/Shanghai", "invalid_timezone")
+        out["timezone"] = tz
+    if "archived" in body:
+        out["archived"] = 1 if body.get("archived") else 0
+    if "settings" in body:
+        st = body.get("settings")
+        if not isinstance(st, dict):
+            raise ApiError(400, "settings 必须是对象", "invalid_settings")
+        clean = {}
+        if isinstance(st.get("exclude_paths"), list):
+            clean["exclude_paths"] = [clean_text(x, 120) for x in st["exclude_paths"] if clean_text(x, 120)][:30]
+        if "spa" in st:
+            clean["spa"] = bool(st.get("spa"))
+        if "enabled" in st:
+            clean["enabled"] = bool(st.get("enabled"))
+        if "retention_days" in st and st.get("retention_days") is not None:
+            try:
+                rd = int(st.get("retention_days"))
+                clean["retention_days"] = max(1, min(1095, rd))
+            except Exception:
+                raise ApiError(400, "retention_days 必须是 1-1095 的整数", "invalid_retention")
+        if "track_bots" in st:
+            clean["track_bots"] = bool(st.get("track_bots"))
+        out["settings"] = json.dumps(clean, ensure_ascii=False)
+    return out
+
+
+@route("POST", r"/api/sites")
+def api_create_site(ctx):
+    body = ctx["json"]()
+    data = _validate_site_payload(body)
+    conn = ctx["conn"]
+    if conn.execute("SELECT 1 FROM sites WHERE domain=?", (data["domain"],)).fetchone():
+        raise ApiError(409, "该主域名已存在站点", "duplicate_domain")
+    now = now_ts()
+    sid = new_site_id(conn)
+    token = new_site_token()
+    conn.execute(
+        """INSERT INTO sites(id, name, domain, aliases, token, timezone, created_at, updated_at, archived, settings)
+           VALUES(?,?,?,?,?,?,?,?,0,?)""",
+        (sid, data["name"], data["domain"], data.get("aliases", ""), token,
+         data.get("timezone", "Asia/Shanghai"), now, now, data.get("settings", "{}")),
+    )
+    audit(conn, "create_site", ctx["user"]["username"], f"{sid} {data['domain']}")
+    conn.commit()
+    return {"site": get_site_by_id(conn, sid)}
+
+
+@route("GET", r"/api/sites/([a-z0-9]{4,16})")
+def api_get_site(ctx):
+    site = get_site_by_id(ctx["conn"], ctx["match"][0])
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    return {"site": site}
+
+
+@route("PATCH", r"/api/sites/([a-z0-9]{4,16})")
+def api_update_site(ctx):
+    sid = ctx["match"][0]
+    conn = ctx["conn"]
+    if not get_site_by_id(conn, sid):
+        raise ApiError(404, "站点不存在", "not_found")
+    body = ctx["json"]()
+    data = _validate_site_payload(body, partial=True)
+    if not data:
+        raise ApiError(400, "没有可更新的字段", "empty_update")
+    if "domain" in data:
+        dup = conn.execute("SELECT 1 FROM sites WHERE domain=? AND id!=?", (data["domain"], sid)).fetchone()
+        if dup:
+            raise ApiError(409, "该主域名已被其他站点使用", "duplicate_domain")
+    data["updated_at"] = now_ts()
+    cols = ", ".join(f"{k}=?" for k in data)
+    conn.execute(f"UPDATE sites SET {cols} WHERE id=?", list(data.values()) + [sid])
+    audit(conn, "update_site", ctx["user"]["username"], sid)
+    conn.commit()
+    return {"site": get_site_by_id(conn, sid)}
+
+
+@route("DELETE", r"/api/sites/([a-z0-9]{4,16})")
+def api_delete_site(ctx):
+    sid = ctx["match"][0]
+    conn = ctx["conn"]
+    site = get_site_by_id(conn, sid)
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    conn.execute("DELETE FROM pageviews WHERE site_id=?", (sid,))
+    conn.execute("DELETE FROM events WHERE site_id=?", (sid,))
+    conn.execute("DELETE FROM sites WHERE id=?", (sid,))
+    audit(conn, "delete_site", ctx["user"]["username"], f"{sid} {site['domain']}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("GET", r"/api/sites/([a-z0-9]{4,16})/verify")
+def api_verify_site(ctx):
+    conn = ctx["conn"]
+    sid = ctx["match"][0]
+    site = get_site_by_id(conn, sid)
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    now = now_ts()
+    hits_24h = conn.execute(
+        "SELECT COUNT(*) AS c FROM pageviews WHERE site_id=? AND ts>=?", (sid, now - 86400)
+    ).fetchone()["c"]
+    last = conn.execute("SELECT MAX(ts) AS t FROM pageviews WHERE site_id=?", (sid,)).fetchone()["t"]
+    last_event = conn.execute("SELECT MAX(ts) AS t FROM events WHERE site_id=?", (sid,)).fetchone()["t"]
+    last_ts = max(last or 0, last_event or 0)
+    return {
+        "verified": bool(last_ts),
+        "active": bool(last_ts and last_ts > now - 3600),
+        "hits_24h": hits_24h,
+        "last_hit": last_ts or None,
+    }
+
+
+@route("GET", r"/api/stats")
+def api_stats(ctx):
+    conn = ctx["conn"]
+    qs = ctx["query"]
+    site_param = query_param(qs, "site", "all")
+    site = None
+    if site_param and site_param != "all":
+        site = get_site_by_id(conn, site_param)
+        if not site:
+            raise ApiError(404, "站点不存在", "not_found")
+    filters = {}
+    for k in ("path", "country", "device", "browser", "os", "channel", "ref_host", "utm_source", "utm_campaign", "source_type"):
+        v = query_param(qs, k, "")
+        if v:
+            filters[k] = v[:120]
+    bot = query_param(qs, "bot", "human")
+    if bot in ("human", "bot", "all"):
+        filters["bot"] = bot
+    params = {
+        "days": query_param(qs, "days", "7"),
+        "from": query_param(qs, "from", ""),
+        "to": query_param(qs, "to", ""),
+        "granularity": query_param(qs, "granularity", ""),
+        "tz": query_param(qs, "tz", ""),
+    }
+    data = build_stats(conn, site, params, filters)
+    data["filters"] = filters
+    return data
+
+
+def _export_query(conn, site, kind, start, end):
+    if kind == "events":
+        rows = conn.execute(
+            """SELECT ts, site_id, name, path, props, country, device, browser, ip, visitor_id, session_id
+               FROM events WHERE site_id=? AND ts>=? AND ts<? ORDER BY ts DESC LIMIT ?""",
+            (site["id"], start, end, MAX_EXPORT_ROWS),
+        ).fetchall()
+        header = ["time_utc", "site_id", "name", "path", "props", "country", "device", "browser", "ip", "visitor_id", "session_id"]
+    else:
+        rows = conn.execute(
+            """SELECT ts, site_id, path, title, hostname, referrer, ref_host, channel, source_type, country, region, city,
+                      device, browser, os, screen, lang, utm_source, utm_medium, utm_campaign, utm_term,
+                      utm_content, duration_ms, engaged, ip, is_bot, is_new, visitor_id, session_id
+               FROM pageviews WHERE site_id=? AND ts>=? AND ts<? ORDER BY ts DESC LIMIT ?""",
+            (site["id"], start, end, MAX_EXPORT_ROWS),
+        ).fetchall()
+        header = ["time_utc", "site_id", "path", "title", "hostname", "referrer", "ref_host", "channel", "source_type",
+                  "country", "region", "city", "device", "browser", "os", "screen", "lang", "utm_source", "utm_medium",
+                  "utm_campaign", "utm_term", "utm_content", "duration_ms", "engaged", "ip", "is_bot", "is_new",
+                  "visitor_id", "session_id"]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for r in rows:
+        vals = []
+        for i, v in enumerate(tuple(r)):
+            if i == 0:
+                vals.append(datetime.fromtimestamp(v, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+            else:
+                vals.append(v)
+        writer.writerow(vals)
+    return buf.getvalue()
+
+
+@route("GET", r"/api/sites/([a-z0-9]{4,16})/export")
+def api_export(ctx):
+    conn = ctx["conn"]
+    sid = ctx["match"][0]
+    site = get_site_by_id(conn, sid)
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    qs = ctx["query"]
+    kind = query_param(qs, "type", "pageviews")
+    if kind not in ("pageviews", "events"):
+        raise ApiError(400, "type 只支持 pageviews 或 events", "invalid_type")
+    params = {"from": query_param(qs, "from", ""), "to": query_param(qs, "to", ""),
+              "days": query_param(qs, "days", "30"), "tz": query_param(qs, "tz", "")}
+    rng = resolve_range(params, site)
+    csv_text = _export_query(conn, site, kind, rng["start"], rng["end"])
+    filename = f"{site['id']}-{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
+    return {
+        "_raw": csv_text.encode("utf-8-sig"),
+        "_content_type": "text/csv; charset=utf-8",
+        "_headers": {"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    }
+
+
+@route("POST", r"/api/collect", False)
+def api_collect(ctx):
+    ip = ctx["ip"]
+    if not collect_limiter.allow(ip):
+        return {"_status": 204}
+    raw = ctx["body"]
+    if not raw or len(raw) > MAX_PAYLOAD:
+        raise ApiError(413, "payload too large", "too_large")
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        raise ApiError(400, "invalid json", "bad_request")
+    if not isinstance(payload, dict):
+        raise ApiError(400, "invalid payload", "bad_request")
+
+    token = str(payload.get("s") or "")
+    kind = str(payload.get("t") or "pageview").lower()
+    conn = ctx["conn"]
+    site = get_site_by_token(conn, token) if token else None
+    if not site or site.get("archived"):
+        raise ApiError(404, "unknown site", "unknown_site")
+    if (site.get("settings") or {}).get("enabled") is False:
+        return {"_status": 204}
+
+    ua = get_header(ctx["headers"], "user-agent", "")
+    origin = get_header(ctx["headers"], "origin", "") or get_header(ctx["headers"], "referer", "")
+    if not same_origin_or_allowed(origin, site, ALLOW_ANY_ORIGIN):
+        raise ApiError(403, "domain not allowed for this site", "origin_not_allowed")
+
+    if kind == "ping":
+        pid = str(payload.get("pid") or "")
+        try:
+            dur = int(payload.get("d") or 0)
+        except Exception:
+            dur = 0
+        dur = max(0, min(dur, 4 * 3600 * 1000))
+        engaged = 1 if (dur >= 3000 or payload.get("e")) else 0
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,40}", pid):
+            conn.execute(
+                """UPDATE pageviews
+                   SET duration_ms = MAX(duration_ms, ?), engaged = MAX(engaged, ?)
+                   WHERE id=? AND site_id=?""",
+                (dur, engaged, pid, site["id"]),
+            )
+            conn.commit()
+        return {"_status": 204}
+
+    secret = ctx["secret"]
+    geo = geo_resolver()
+    bot = 1 if is_bot(ua) else 0
+
+    if kind == "event":
+        if bot:
+            return {"_status": 204}
+        name = clean_text(payload.get("n") or payload.get("name"), 64)
+        if not name:
+            return {"_status": 204}
+        ev = build_event(site, payload, ip, ua, ctx["headers"], secret, geo)
+        if excluded_by_settings(site, ev["path"]):
+            return {"_status": 204}
+        conn.execute(
+            """INSERT INTO events(site_id, ts, visitor_id, session_id, name, path, props, country, device, browser, ip)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (ev["site_id"], ev["ts"], ev["visitor_id"], ev["session_id"], ev["name"], ev["path"],
+             ev["props"], ev["country"], ev["device"], ev["browser"], ev["ip"]),
+        )
+        pid = str(payload.get("pid") or "")
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,40}", pid):
+            conn.execute("UPDATE pageviews SET engaged=1 WHERE id=? AND site_id=?", (pid, site["id"]))
+        conn.commit()
+        return {"_status": 204}
+
+    # default: pageview
+    pv = build_pageview(site, payload, ip, ua, ctx["headers"], secret, geo)
+    if excluded_by_settings(site, pv["path"]):
+        return {"_status": 204}
+    if bot and (site.get("settings") or {}).get("track_bots") is False:
+        return {"_status": 204}
+    exists = conn.execute("SELECT 1 FROM pageviews WHERE id=?", (pv["id"],)).fetchone()
+    if exists:
+        return {"_status": 204}
+    pv["is_bot"] = bot
+    seen = conn.execute(
+        "SELECT 1 FROM pageviews WHERE site_id=? AND visitor_id=? LIMIT 1",
+        (site["id"], pv["visitor_id"]),
+    ).fetchone()
+    pv["is_new"] = 0 if seen else 1
+    conn.execute(
+        """INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path, title, hostname, referrer,
+               ref_host, channel, country, region, city, device, browser, os, screen, lang,
+               utm_source, utm_medium, utm_campaign, utm_term, utm_content,
+               ip, ua, source_type, is_bot, is_new)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (pv["id"], pv["site_id"], pv["ts"], pv["visitor_id"], pv["session_id"], pv["path"], pv["title"],
+         pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"],
+         pv["device"], pv["browser"], pv["os"], pv["screen"], pv["lang"],
+         pv["utm_source"], pv["utm_medium"], pv["utm_campaign"], pv["utm_term"], pv["utm_content"],
+         pv["ip"], pv["ua"], pv["source_type"], pv["is_bot"], pv["is_new"]),
+    )
+    # Best-effort periodic retention check during ingest is skipped; a background task handles it.
+    conn.commit()
+    return {"_status": 204}
+
+
+@route("GET", r"/api/visits")
+def api_visits(ctx):
+    conn = ctx["conn"]
+    qs = ctx["query"]
+    site_param = query_param(qs, "site", "all")
+    site = None
+    if site_param and site_param != "all":
+        site = get_site_by_id(conn, site_param)
+        if not site:
+            raise ApiError(404, "站点不存在", "not_found")
+    params = {
+        "days": query_param(qs, "days", "7"),
+        "from": query_param(qs, "from", ""),
+        "to": query_param(qs, "to", ""),
+        "tz": query_param(qs, "tz", ""),
+    }
+    rng = resolve_range(params, site)
+    try:
+        limit = int(query_param(qs, "limit", "50"))
+        offset = int(query_param(qs, "offset", "0"))
+    except Exception:
+        limit, offset = 50, 0
+    bot = query_param(qs, "bot", "human")
+    if bot not in ("human", "bot", "all"):
+        bot = "human"
+    data = visits_page(
+        conn,
+        site["id"] if site else None,
+        rng["start"],
+        rng["end"],
+        query_param(qs, "q", ""),
+        bot,
+        limit,
+        offset,
+    )
+    data["range"] = {"start": rng["start"], "end": rng["end"]}
+    return data
+
+
+@route("POST", r"/api/sites/([a-z0-9]{4,16})/clear")
+def api_clear_site(ctx):
+    sid = ctx["match"][0]
+    body = ctx["json"]()
+    if body.get("confirm") != "DELETE":
+        raise ApiError(400, "需要二次确认：请提交 confirm=DELETE", "confirm_required")
+    conn = ctx["conn"]
+    site = get_site_by_id(conn, sid)
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    pv = conn.execute("DELETE FROM pageviews WHERE site_id=?", (sid,)).rowcount
+    ev = conn.execute("DELETE FROM events WHERE site_id=?", (sid,)).rowcount
+    audit(conn, "clear_site", ctx["user"]["username"], f"{sid} pv={pv} ev={ev}")
+    conn.commit()
+    return {"ok": True, "deleted_pageviews": pv, "deleted_events": ev}
+
+
+# --------------------------------------------------------------------------- HTTP plumbing
+
+def make_cookie(value, secure, max_age):
+    parts = [f"{SESSION_COOKIE}={value}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={max_age}"]
+    if secure:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "LybAnalytics/" + VERSION
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("SEO_QUIET"):
+            return
+        sys.stderr.write("[%s] %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), self.address_string(), fmt % args))
+
+    def do_OPTIONS(self):
+        self._send(204, b"", headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Max-Age": "86400",
+        })
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_PAYLOAD:
+            raise ApiError(413, "请求体过大", "too_large")
+        if length <= 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _handle(self, method):
+        started = time.time()
+        parsed = urlsplit(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        db_path = self.server.db_path
+        conn = None
+        try:
+            if not path.startswith("/api/"):
+                if method != "GET":
+                    raise ApiError(404, "not found", "not_found")
+                self._serve_static(path)
+                return
+
+            conn = connect(db_path)
+            conn.execute("PRAGMA foreign_keys=ON")
+            ip = client_ip(self.headers, self.client_address[0] if self.client_address else "")
+            token = auth.parse_cookies(self.headers.get("Cookie", "")).get(SESSION_COOKIE)
+            user = get_session_user(conn, token) if token else None
+            proto = (get_header(self.headers, "x-forwarded-proto", "") or "").split(",")[0].strip().lower()
+            is_https = proto == "https" or bool(get_header(self.headers, "cf-visitor", "").find("https") >= 0)
+
+            ctx = {
+                "conn": conn,
+                "headers": self.headers,
+                "ip": ip,
+                "query": qs,
+                "match": [],
+                "user": user,
+                "is_https": is_https,
+                "body": b"",
+                "secret": None,
+                "method": method,
+                "path": path,
+            }
+            ctx["secret"] = get_secret(conn) if path == "/api/collect" else None
+
+            def json_body(limit=MAX_PAYLOAD):
+                if not ctx["body"]:
+                    raise ApiError(400, "empty body", "empty_body")
+                try:
+                    data = json.loads(ctx["body"].decode("utf-8", "replace"))
+                except Exception:
+                    raise ApiError(400, "invalid json", "bad_request")
+                if not isinstance(data, dict):
+                    raise ApiError(400, "json object expected", "bad_request")
+                return data
+
+            ctx["json"] = json_body
+
+            matched = None
+            for m, pattern, auth_required, fn in ROUTES:
+                if m != method:
+                    continue
+                mo = pattern.match(path)
+                if mo:
+                    matched = (pattern, auth_required, fn, mo)
+                    break
+            if not matched:
+                raise ApiError(404, "接口不存在", "not_found")
+            _, auth_required, fn, mo = matched
+
+            # CSRF guard for cookie-authenticated write operations
+            if auth_required and method in ("POST", "PATCH", "DELETE"):
+                origin = get_header(self.headers, "Origin", "")
+                host = get_header(self.headers, "Host", "")
+                if origin:
+                    if normalize_host(origin) != normalize_host(host):
+                        raise ApiError(403, "跨站请求被拒绝", "csrf")
+                if not ctx["body"] and int(self.headers.get("Content-Length") or 0) > 0:
+                    ctx["body"] = self._read_body()
+
+            if not ctx["body"] and method in ("POST", "PATCH") and path != "/api/auth/logout":
+                ctx["body"] = self._read_body()
+
+            if auth_required and not user:
+                raise ApiError(401, "请先登录", "unauthorized")
+
+            ctx["match"] = list(mo.groups())
+            result = fn(ctx)
+
+            if isinstance(result, dict) and "_raw" in result:
+                self._send(result.get("_status", 200), result["_raw"],
+                           content_type=result.get("_content_type", "application/octet-stream"),
+                           headers=result.get("_headers"))
+                return
+            if isinstance(result, dict) and "_status" in result:
+                extra = {}
+                if ctx.get("set_cookie"):
+                    extra["Set-Cookie"] = ctx["set_cookie"]
+                if path == "/api/collect" or path.startswith("/api/"):
+                    extra["Access-Control-Allow-Origin"] = "*"
+                self._send(result["_status"], b"", headers=extra)
+                return
+            headers = {}
+            if ctx.get("set_cookie"):
+                headers["Set-Cookie"] = ctx["set_cookie"]
+            if path == "/api/collect":
+                headers["Access-Control-Allow-Origin"] = "*"
+            self._send_json(200, result, headers=headers)
+        except ApiError as e:
+            self._send_json(e.status, {"error": e.message, "code": e.code})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            traceback.print_exc()
+            try:
+                self._send_json(500, {"error": "服务器内部错误", "code": "internal_error"})
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                conn.close()
+            if os.environ.get("SEO_ACCESS_LOG"):
+                sys.stderr.write("%s %s %s %.1fms\n" % (method, path, getattr(self, "last_status", "-"), (time.time() - started) * 1000))
+
+    def _send_json(self, status, obj, headers=None):
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send(status, body, content_type="application/json; charset=utf-8", headers=headers)
+
+    def _send(self, status, body, content_type="text/plain; charset=utf-8", headers=None):
+        self.last_status = status
+        if status == 204:
+            self.send_response(204)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        hdrs = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+        }
+        if headers:
+            hdrs.update(headers)
+        if hdrs.get("Cache-Control") is None and status == 200 and "json" in content_type:
+            hdrs["Cache-Control"] = "no-store"
+        self.send_response(status)
+        for k, v in hdrs.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _serve_static(self, path):
+        if path in ("/t.js", "/tracker.js"):
+            try:
+                with open(TRACKER_FILE, "rb") as f:
+                    data = f.read()
+            except OSError:
+                raise ApiError(404, "tracker not found", "not_found")
+            self._send(200, data, content_type="application/javascript; charset=utf-8", headers={
+                "Cache-Control": "public, max-age=600",
+                "Access-Control-Allow-Origin": "*",
+            })
+            return
+
+        rel = path.lstrip("/")
+        if not rel:
+            rel = "index.html"
+        static_root = os.path.realpath(STATIC_DIR)
+        candidate = os.path.realpath(os.path.join(static_root, rel))
+        if not candidate.startswith(static_root + os.sep) and candidate != static_root:
+            raise ApiError(403, "forbidden", "forbidden")
+        if not os.path.isfile(candidate):
+            # SPA history fallback for client-side routes
+            if "." in os.path.basename(path) and not path.endswith(".html"):
+                raise ApiError(404, "not found", "not_found")
+            candidate = os.path.join(static_root, "index.html")
+            if not os.path.isfile(candidate):
+                raise ApiError(404, "frontend not built", "not_built")
+        ctype = mimetypes.guess_type(candidate)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+            ctype += "; charset=utf-8"
+        with open(candidate, "rb") as f:
+            data = f.read()
+
+        is_asset = "/assets/" in candidate
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable" if is_asset else "no-cache",
+            "Content-Security-Policy": (
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+                "frame-ancestors 'self'; base-uri 'self'"
+            ),
+            "X-Frame-Options": "SAMEORIGIN",
+        }
+        # gzip text assets when client supports it
+        accept = get_header(self.headers, "Accept-Encoding", "")
+        if "gzip" in accept and len(data) > 1024 and (
+            ctype.startswith("text/") or "javascript" in ctype or "json" in ctype or "svg" in ctype
+        ):
+            data = gzip.compress(data, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+        self._send(200, data, content_type=ctype, headers=headers)
+
+
+class AnalyticsServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, addr, handler, db_path):
+        self.db_path = db_path
+        super().__init__(addr, handler)
+
+
+# --------------------------------------------------------------------------- CLI
+
+def snippet_for(site, base_url=None):
+    base = (base_url or os.environ.get("SEO_PUBLIC_URL") or "https://seo.lyb-world.com").rstrip("/")
+    return (
+        f'<script defer src="{base}/t.js" data-site="{site["token"]}"></script>'
+    )
+
+
+def cmd_serve(args):
+    db_path = args.db
+    init_db(db_path)
+    conn = connect(db_path)
+    get_secret(conn)
+    admin_file = os.path.join(os.path.dirname(os.path.abspath(db_path)), "initial-admin.txt")
+    created = ensure_admin(conn, args.username, args.password, admin_file)
+    conn.close()
+    if created:
+        print("=" * 60)
+        print("Initial admin account created")
+        print(f"  username: {created['username']}")
+        print(f"  password: {created['password']}")
+        if created.get("generated"):
+            print(f"  written to: {admin_file}")
+        print("=" * 60, flush=True)
+    def _retention_loop():
+        default_days = int(os.environ.get("SEO_RETENTION_DAYS") or 365)
+        max_rows = int(os.environ.get("SEO_MAX_ROWS_PER_SITE") or 300000)
+        while True:
+            try:
+                c = connect(db_path)
+                res = prune_data(c, default_days, max_rows)
+                c.close()
+                if res["pageviews"] or res["events"]:
+                    print(f"retention: removed pageviews={res['pageviews']} events={res['events']}", flush=True)
+            except Exception as exc:  # never crash the server because of cleanup
+                print(f"retention error: {exc}", flush=True)
+            time.sleep(1800)
+
+    threading.Thread(target=_retention_loop, name="retention", daemon=True).start()
+    httpd = AnalyticsServer((args.host, args.port), Handler, db_path)
+    print(f"Lyb Analytics {VERSION} listening on http://{args.host}:{args.port} (db={db_path})", flush=True)
+
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+def cmd_init(args):
+    init_db(args.db)
+    conn = connect(args.db)
+    get_secret(conn)
+    created = ensure_admin(conn, args.username, args.password,
+                           os.path.join(os.path.dirname(os.path.abspath(args.db)), "initial-admin.txt"))
+    if created:
+        print(json.dumps(created, ensure_ascii=False))
+    elif args.reset:
+        now = now_ts()
+        pw = args.password or secrets.token_urlsafe(12)
+        conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE username=?", (hash_password(pw), now, args.username))
+        if conn.total_changes == 0:
+            conn.execute("INSERT INTO users(username, password_hash, created_at, updated_at) VALUES(?,?,?,?)",
+                         (args.username, hash_password(pw), now, now))
+        conn.commit()
+        print(json.dumps({"username": args.username, "password": pw, "reset": True}, ensure_ascii=False))
+    else:
+        print("admin already exists (use --reset to set a new password)")
+    conn.close()
+
+
+def cmd_add_site(args):
+    init_db(args.db)
+    conn = connect(args.db)
+    domain = normalize_host(args.domain)
+    if not domain:
+        print("invalid domain", file=sys.stderr)
+        sys.exit(2)
+    existing = conn.execute("SELECT * FROM sites WHERE domain=?", (domain,)).fetchone()
+    if existing:
+        site = row_to_site(existing)
+        print(f"site already exists: {site['id']} {site['domain']}")
+    else:
+        now = now_ts()
+        sid = new_site_id(conn)
+        token = new_site_token()
+        aliases = ",".join(normalize_host(a) for a in (args.aliases or []) if normalize_host(a))
+        conn.execute(
+            """INSERT INTO sites(id, name, domain, aliases, token, timezone, created_at, updated_at, archived, settings)
+               VALUES(?,?,?,?,?,?,?,?,0,'{}')""",
+            (sid, args.name or domain, domain, aliases, token, args.timezone, now, now),
+        )
+        conn.commit()
+        site = get_site_by_id(conn, sid)
+        print(f"created site: {site['id']} {site['domain']}")
+    print(snippet_for(site, args.base_url))
+    conn.close()
+
+
+def cmd_list_sites(args):
+    init_db(args.db)
+    conn = connect(args.db)
+    since = now_ts() - 7 * 86400
+    for r in conn.execute("SELECT * FROM sites ORDER BY created_at").fetchall():
+        s = row_to_site(r)
+        a = site_activity(conn, s["id"], since)
+        last = datetime.fromtimestamp(a["last_ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if a["last_ts"] else "never"
+        print(f"{s['id']}  {s['domain']:<32}  {s['name']:<20}  7d PV={a['pv']:<7} UV={a['uv']:<6} last={last}")
+    conn.close()
+
+
+def cmd_reset_password(args):
+    init_db(args.db)
+    conn = connect(args.db)
+    now = now_ts()
+    pw = args.password or secrets.token_urlsafe(12)
+    row = conn.execute("SELECT id FROM users WHERE username=?", (args.username,)).fetchone()
+    if row:
+        conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", (hash_password(pw), now, row["id"]))
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
+    else:
+        conn.execute("INSERT INTO users(username, password_hash, created_at, updated_at) VALUES(?,?,?,?)",
+                     (args.username, hash_password(pw), now, now))
+    conn.commit()
+    print(f"username={args.username}\npassword={pw}")
+    conn.close()
+
+
+def cmd_prune(args):
+    init_db(args.db)
+    conn = connect(args.db)
+    cutoff = now_ts() - args.days * 86400
+    pv = conn.execute("DELETE FROM pageviews WHERE ts < ?", (cutoff,)).rowcount
+    ev = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,)).rowcount
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_ts(),))
+    conn.commit()
+    print(f"pruned pageviews={pv} events={ev} older than {args.days} days")
+    conn.close()
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="lyb-analytics", description="Lyb Analytics backend")
+    p.add_argument("--db", default=default_db_path(), help="SQLite database path (default: SEO_DB or ./data/analytics.db)")
+    sub = p.add_subparsers(dest="command")
+
+    s = sub.add_parser("serve", help="run the HTTP server")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8787)
+    s.add_argument("--username", default=None)
+    s.add_argument("--password", default=None)
+    s.set_defaults(func=cmd_serve)
+
+    i = sub.add_parser("init", help="initialize the database and admin user")
+    i.add_argument("--username", default="admin")
+    i.add_argument("--password", default=None)
+    i.add_argument("--reset", action="store_true")
+    i.set_defaults(func=cmd_init)
+
+    a = sub.add_parser("add-site", help="create a site and print its snippet")
+    a.add_argument("--name", default="")
+    a.add_argument("--domain", required=True)
+    a.add_argument("--aliases", nargs="*", default=[])
+    a.add_argument("--timezone", default="Asia/Shanghai")
+    a.add_argument("--base-url", default="")
+    a.set_defaults(func=cmd_add_site)
+
+    l = sub.add_parser("list-sites", help="list sites with 7d traffic")
+    l.set_defaults(func=cmd_list_sites)
+
+    r = sub.add_parser("reset-password", help="reset an admin password")
+    r.add_argument("--username", default="admin")
+    r.add_argument("--password", default=None)
+    r.set_defaults(func=cmd_reset_password)
+
+    pr = sub.add_parser("prune", help="delete data older than N days")
+    pr.add_argument("--days", type=int, default=365)
+    pr.set_defaults(func=cmd_prune)
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 1
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
