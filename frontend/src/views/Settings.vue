@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">设置</div>
-        <div class="page-sub">账号安全、外观主题与系统信息</div>
+        <div class="page-sub">账号安全、外观主题、AI 助手与系统信息</div>
       </div>
     </div>
 
@@ -12,11 +12,65 @@
         <DataCard title="修改密码" subtitle="修改后所有会话将失效，需要重新登录">
           <div class="form-grid">
             <MInput v-model="pw.current" type="password" label="当前密码" autocomplete="current-password" fluid />
-            <MInput v-model="pw.next" type="password" label="新密码" autocomplete="new-password" help-text="至少 8 位" fluid />
+            <MInput v-model="pw.next" type="password" label="新密码" autocomplete="new-password" help-text="至少 8 位，不能是纯数字或纯字母" fluid />
             <MInput v-model="pw.confirm" type="password" label="确认新密码" autocomplete="new-password" fluid />
             <div v-if="pwError" class="login-error" style="margin: 0">{{ pwError }}</div>
             <div class="flex gap-8">
               <MButton type="primary" :loading="pwSaving" label="保存新密码" @click="changePassword" />
+            </div>
+          </div>
+        </DataCard>
+      </div>
+
+      <div class="col-6">
+        <DataCard title="两步验证（TOTP）" subtitle="登录时在密码之外再验证 6 位动态码，支持恢复码">
+          <div v-if="recoveryCodes.length" class="mfa-steps">
+            <div class="mfa-step"><b>请立即保存以下恢复码</b>：每个只能使用一次，用于无法获取动态码时登录，关闭后不再显示。</div>
+            <div class="secret-box" style="flex-direction: column; align-items: flex-start; gap: 8px">
+              <div class="mono" style="line-height: 1.9">{{ recoveryCodes.join('　') }}</div>
+              <MButton size="small" label="复制全部恢复码" @click="copyText(recoveryCodes.join('\n'))" />
+            </div>
+            <MButton label="我已保存" @click="recoveryCodes = []" />
+          </div>
+          <div v-else-if="!mfa.totp_enabled" class="mfa-steps">
+            <div class="mfa-step">开启后，登录时需要输入身份验证器 App（Google Authenticator、Microsoft Authenticator、1Password 等）生成的动态码。</div>
+            <div v-if="!mfaSetup">
+              <MButton type="primary" :loading="mfaBusy" label="开启两步验证" @click="startMfa" />
+            </div>
+            <template v-else>
+              <div class="mfa-step">
+                <b>第 1 步</b>：在身份验证器 App 中手动添加账号，密钥如下（基于时间，6 位数字，30 秒）：
+              </div>
+              <div class="secret-box">
+                <span class="mono">{{ mfaSetup.secret }}</span>
+                <MButton size="small" label="复制密钥" @click="copyText(mfaSetup.secret)" />
+              </div>
+              <div class="mfa-step">也可复制以下链接在支持 otpauth 的 App 中打开：<span class="mono" style="word-break: break-all">{{ mfaSetup.uri }}</span></div>
+              <div class="mfa-step"><b>第 2 步</b>：输入 App 当前显示的 6 位验证码完成绑定：</div>
+              <div class="form-grid">
+                <MInput v-model="mfaCode" label="动态验证码" placeholder="6 位数字" autocomplete="one-time-code" fluid />
+                <div v-if="mfaError" class="login-error" style="margin: 0">{{ mfaError }}</div>
+                <div class="flex gap-8">
+                  <MButton type="primary" :loading="mfaBusy" label="确认开启" @click="enableMfa" />
+                  <MButton label="取消" @click="cancelMfa" />
+                </div>
+              </div>
+            </template>
+          </div>
+          <div v-else class="mfa-steps">
+            <div class="flex" style="justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border)">
+              <span class="muted">状态</span>
+              <span class="tag green">已开启</span>
+            </div>
+            <div class="flex" style="justify-content: space-between; padding: 10px 0">
+              <span class="muted">剩余恢复码</span>
+              <b>{{ mfa.recovery_codes_left }} 个</b>
+            </div>
+            <MInput v-model="mfaCode" label="动态验证码" placeholder="输入当前 6 位动态码以继续" autocomplete="one-time-code" fluid />
+            <div v-if="mfaError" class="login-error" style="margin: 0">{{ mfaError }}</div>
+            <div class="flex gap-8 wrap">
+              <MButton :loading="mfaBusy" label="重新生成恢复码" @click="regenRecovery" />
+              <MButton :loading="mfaBusy" label="关闭两步验证" @click="disableMfa" />
             </div>
           </div>
         </DataCard>
@@ -48,20 +102,81 @@
         </DataCard>
       </div>
 
-      <div class="col-12">
+      <div class="col-6">
         <DataCard title="数据与隐私说明">
-          <div class="grid grid-12" style="gap: 12px">
-            <div class="col-4">
+          <div class="form-grid">
+            <div>
               <div class="step-title">独立 SQLite 数据库</div>
               <div class="step-desc">分析数据存储在与业务库分离的 SQLite（WAL 模式）中，便于单独备份与迁移。</div>
             </div>
-            <div class="col-4">
+            <div>
               <div class="step-title">自动清理与上限</div>
-              <div class="step-desc">后台任务每 30 分钟检查一次保留期（默认 365 天，单站点可在编辑站点时覆盖）与单站点行数上限。</div>
+              <div class="step-desc">后台任务每 30 分钟检查一次保留期（默认 365 天，单站点可覆盖）与单站点行数上限。</div>
             </div>
-            <div class="col-4">
+            <div>
               <div class="step-title">采集开关与过滤</div>
               <div class="step-desc">可在「站点管理 → 编辑」中暂停采集；已知爬虫单独标记，默认不进入统计；支持排除路径与域名白名单校验。</div>
+            </div>
+          </div>
+        </DataCard>
+      </div>
+
+      <div class="col-12">
+        <DataCard title="AI 助手" subtitle="配置大模型服务商后，可在「AI 助手」页用自然语言查询各站点数据（只读，不会修改数据）">
+          <div class="form-grid">
+            <div class="flex gap-12 wrap">
+              <div class="flex gap-8">
+                <MSwitch v-model="ai.enabled" />
+                <span class="text-sm">启用 AI 助手</span>
+              </div>
+              <div v-if="ai.enabled && !ai.has_key" class="tag amber">尚未填写 API Key</div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label">模型服务商</label>
+                <MSelect v-model="ai.provider" :options="providerOptions" @update:model-value="onProviderChange" />
+              </div>
+              <div class="field">
+                <label class="field-label">模型名称</label>
+                <input v-model="ai.model" class="field-input" list="ai-models" placeholder="例如 deepseek-chat" />
+                <datalist id="ai-models">
+                  <option v-for="m in currentPreset.models || []" :key="m" :value="m" />
+                </datalist>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label">接口地址（Base URL）</label>
+                <input v-model="ai.base_url" class="field-input" placeholder="https://api.deepseek.com/v1" />
+              </div>
+              <div class="field">
+                <label class="field-label">API Key</label>
+                <input v-model="ai.api_key" class="field-input" type="password" autocomplete="new-password"
+                       :placeholder="ai.has_key ? `已保存（${ai.api_key_masked}），留空不修改` : '粘贴 API Key'" />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label">温度（temperature，0–2）</label>
+                <input v-model="ai.temperature" class="field-input" inputmode="decimal" placeholder="0.3" />
+              </div>
+              <div class="field">
+                <label class="field-label">最大输出 Token（可选）</label>
+                <input v-model="ai.max_tokens" class="field-input" inputmode="numeric" placeholder="留空由模型决定" />
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label">系统提示词（可选，留空使用内置数据分析提示词）</label>
+              <textarea v-model="ai.system_prompt" class="field-input" rows="3" placeholder="例如：回答时优先使用简体中文，给出简洁结论与优化建议"></textarea>
+            </div>
+            <div v-if="aiError" class="login-error" style="margin: 0">{{ aiError }}</div>
+            <div v-if="aiTest" class="text-sm" :style="{ color: aiTest.ok ? 'var(--down)' : 'var(--up)' }">
+              {{ aiTest.ok ? `连接成功，模型 ${aiTest.model} 回复：${aiTest.reply}` : `连接失败：${aiTest.error}` }}
+            </div>
+            <div class="flex gap-8 wrap">
+              <MButton type="primary" :loading="aiSaving" label="保存配置" @click="saveAi" />
+              <MButton :loading="aiTesting" label="测试连接" @click="testAi" />
+              <MButton v-if="ai.has_key" label="清除 API Key" @click="clearAiKey" />
             </div>
           </div>
         </DataCard>
@@ -71,10 +186,12 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { MInput } from 'morya-ui/input'
 import { MButton } from 'morya-ui/button'
+import { MSelect } from 'morya-ui/select'
+import { MSwitch } from 'morya-ui/switch'
 import { message } from 'morya-ui/message'
 import { useTheme } from '../theme'
 import DataCard from '../components/DataCard.vue'
@@ -89,6 +206,38 @@ const pwError = ref('')
 const pwSaving = ref(false)
 const health = reactive({ version: '', time: null })
 
+const mfa = reactive({ totp_enabled: false, recovery_codes_left: 0 })
+const mfaSetup = ref(null)
+const mfaCode = ref('')
+const mfaError = ref('')
+const mfaBusy = ref(false)
+const recoveryCodes = ref([])
+
+const ai = reactive({
+  enabled: false, provider: 'deepseek', base_url: '', model: '', api_key: '',
+  has_key: false, api_key_masked: '', temperature: '', max_tokens: '', system_prompt: '', presets: [],
+})
+const aiError = ref('')
+const aiSaving = ref(false)
+const aiTesting = ref(false)
+const aiTest = ref(null)
+
+const providerOptions = computed(() =>
+  (ai.presets || []).map((p) => ({
+    label: `${p.label}${p.group === 'local' ? '（本地）' : ''}`,
+    value: p.key,
+  })),
+)
+const currentPreset = computed(() => (ai.presets || []).find((p) => p.key === ai.provider) || { models: [] })
+
+function onProviderChange(val) {
+  const p = (ai.presets || []).find((x) => x.key === val)
+  if (!p) return
+  if (p.base_url) ai.base_url = p.base_url
+  if (p.model) ai.model = p.model
+  else ai.model = ''
+}
+
 async function changePassword() {
   pwError.value = ''
   if (!pw.current || !pw.next) {
@@ -97,6 +246,10 @@ async function changePassword() {
   }
   if (pw.next.length < 8) {
     pwError.value = '新密码至少 8 位'
+    return
+  }
+  if (/^\d+$/.test(pw.next) || /^[A-Za-z]+$/.test(pw.next)) {
+    pwError.value = '新密码不能是纯数字或纯字母，请混合字母与数字'
     return
   }
   if (pw.next !== pw.confirm) {
@@ -116,7 +269,179 @@ async function changePassword() {
   }
 }
 
+async function loadSecurity() {
+  try {
+    const d = await api.get('/api/auth/security')
+    Object.assign(mfa, d)
+  } catch (e) {
+    // ignore
+  }
+}
+
+async function startMfa() {
+  mfaError.value = ''
+  mfaBusy.value = true
+  try {
+    mfaSetup.value = await api.post('/api/auth/mfa/setup')
+    mfaCode.value = ''
+  } catch (e) {
+    mfaError.value = e.message || '初始化失败'
+  } finally {
+    mfaBusy.value = false
+  }
+}
+
+function cancelMfa() {
+  mfaSetup.value = null
+  mfaCode.value = ''
+  mfaError.value = ''
+}
+
+async function enableMfa() {
+  mfaError.value = ''
+  if (!mfaCode.value.trim()) {
+    mfaError.value = '请输入动态验证码'
+    return
+  }
+  mfaBusy.value = true
+  try {
+    const d = await api.post('/api/auth/mfa/enable', { secret: mfaSetup.value.secret, code: mfaCode.value.trim() })
+    recoveryCodes.value = d.recovery_codes || []
+    mfaSetup.value = null
+    mfaCode.value = ''
+    message.success('两步验证已开启')
+    await loadSecurity()
+  } catch (e) {
+    mfaError.value = e.message || '验证失败'
+  } finally {
+    mfaBusy.value = false
+  }
+}
+
+async function regenRecovery() {
+  mfaError.value = ''
+  if (!mfaCode.value.trim()) {
+    mfaError.value = '请输入动态验证码'
+    return
+  }
+  mfaBusy.value = true
+  try {
+    const d = await api.post('/api/auth/mfa/recovery', { code: mfaCode.value.trim() })
+    recoveryCodes.value = d.recovery_codes || []
+    mfaCode.value = ''
+    message.success('恢复码已重新生成')
+    await loadSecurity()
+  } catch (e) {
+    mfaError.value = e.message || '操作失败'
+  } finally {
+    mfaBusy.value = false
+  }
+}
+
+async function disableMfa() {
+  mfaError.value = ''
+  if (!mfaCode.value.trim()) {
+    mfaError.value = '请输入动态验证码或恢复码'
+    return
+  }
+  mfaBusy.value = true
+  try {
+    await api.post('/api/auth/mfa/disable', { code: mfaCode.value.trim() })
+    mfaCode.value = ''
+    message.success('两步验证已关闭')
+    await loadSecurity()
+  } catch (e) {
+    mfaError.value = e.message || '操作失败'
+  } finally {
+    mfaBusy.value = false
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('已复制')
+  } catch (e) {
+    message.error('复制失败，请手动选择复制')
+  }
+}
+
+async function loadAi() {
+  try {
+    const d = await api.get('/api/ai/config')
+    Object.assign(ai, d)
+    ai.api_key = ''
+    ai.temperature = String(d.temperature ?? 0.3)
+    ai.max_tokens = d.max_tokens ? String(d.max_tokens) : ''
+  } catch (e) {
+    aiError.value = e.message || '加载配置失败'
+  }
+}
+
+function aiPayload() {
+  const payload = {
+    enabled: ai.enabled,
+    provider: ai.provider,
+    base_url: ai.base_url,
+    model: ai.model,
+    temperature: ai.temperature === '' ? 0.3 : Number(ai.temperature),
+    max_tokens: ai.max_tokens === '' ? 0 : Number(ai.max_tokens),
+    system_prompt: ai.system_prompt,
+  }
+  if (ai.api_key.trim()) payload.api_key = ai.api_key.trim()
+  return payload
+}
+
+async function saveAi() {
+  aiError.value = ''
+  aiTest.value = null
+  aiSaving.value = true
+  try {
+    const d = await api.put('/api/ai/config', aiPayload())
+    Object.assign(ai, d)
+    ai.api_key = ''
+    ai.temperature = String(d.temperature ?? 0.3)
+    ai.max_tokens = d.max_tokens ? String(d.max_tokens) : ''
+    message.success('AI 助手配置已保存')
+  } catch (e) {
+    aiError.value = e.message || '保存失败'
+  } finally {
+    aiSaving.value = false
+  }
+}
+
+async function testAi() {
+  aiError.value = ''
+  aiTest.value = null
+  aiTesting.value = true
+  try {
+    await api.put('/api/ai/config', aiPayload())
+    const d = await api.post('/api/ai/test', {})
+    aiTest.value = { ok: true, ...d }
+  } catch (e) {
+    aiTest.value = { ok: false, error: e.message || '连接失败' }
+  } finally {
+    aiTesting.value = false
+  }
+}
+
+async function clearAiKey() {
+  aiSaving.value = true
+  try {
+    const d = await api.put('/api/ai/config', { clear_key: true })
+    Object.assign(ai, d)
+    ai.api_key = ''
+    message.success('API Key 已清除')
+  } catch (e) {
+    aiError.value = e.message || '操作失败'
+  } finally {
+    aiSaving.value = false
+  }
+}
+
 onMounted(async () => {
+  loadSecurity()
+  loadAi()
   try {
     Object.assign(health, await api.get('/api/health'))
   } catch (e) {

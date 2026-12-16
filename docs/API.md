@@ -85,6 +85,43 @@
 
 返回 `{total, limit, offset, items:[{ts, site_id, site_name, ip, ip_masked, path, title, referrer, ref_host, channel, source_type, country, city, device, os, browser, ua, is_bot, is_new, duration_ms, visitor_id, session_id}]}`；`limit` 最大 200。
 
+## 账号认证与两步验证
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/auth/login` | `{"username","password"}`；开启 TOTP 时返回 `{"mfa_required": true}` |
+| POST | `/api/auth/mfa/verify` | `{"code": "123456" 或恢复码}`，验证后会话才可访问其他接口 |
+| GET | `/api/auth/me` | 已登录返回 `{user}`；待二次验证返回 `{user:null, mfa_required:true}` |
+| GET | `/api/auth/security` | `{totp_enabled, recovery_codes_left}` |
+| POST | `/api/auth/mfa/setup` | 生成 TOTP 密钥与 `otpauth://` 链接（尚未启用） |
+| POST | `/api/auth/mfa/enable` | `{"secret","code"}`，启用并返回 10 个一次性恢复码 |
+| POST | `/api/auth/mfa/disable` | `{"code"}`，关闭 TOTP（需当前动态码或恢复码） |
+| POST | `/api/auth/mfa/recovery` | `{"code"}`，重新生成恢复码 |
+| POST | `/api/auth/password` | `{"current_password","new_password"}`；至少 8 位且不能纯数字/纯字母 |
+
+密码哈希为 PBKDF2-SHA256（210000 轮），连续 5 次失败锁定 15 分钟；会话 Cookie `seo_session` 为 HttpOnly + SameSite=Lax + Secure(HTTPS)。
+
+## AI 助手（仅管理员）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/ai/config` | 读取配置（API Key 脱敏为 `sk-xx...abcd`，附服务商预设） |
+| PUT | `/api/ai/config` | 更新 `enabled/provider/base_url/model/api_key/temperature/max_tokens/system_prompt`；`clear_key:true` 清除 Key |
+| POST | `/api/ai/test` | 用已保存配置发一条最小请求验证连通性 |
+| POST | `/api/ai/chat` | `{"messages":[{role,content}],"site":"all|{id}"}` → `{reply, calls, usage, model}` |
+
+助手只读：模型通过固定工具查询 `list_sites / get_overview / get_trend / get_top_pages / get_breakdown / get_hourly / get_top_ips / get_events / search_visits / compare_sites`，不接触 SQL，也不能修改数据。
+
+## 服务端日志批量采集
+
+`POST /api/collect/batch`（无需登录，同 `site token` 校验）：
+
+```json
+{"hits":[{"s":"wa_...","h":"ip.lyb-world.com","p":"/","ts":1797390000,"ip":"203.0.113.9","ua":"curl/8.4.0","r":"","pid":"<24位幂等ID>"}]}
+```
+
+单次最多 500 条；`pid` 相同自动去重；`h` 必须属于该站点域名/别名。适用于 ip-service 等无浏览器脚本的 API 站点（见 `scripts/log_shipper.py`）。
+
 ## 健康检查
 
 `GET /api/health` → `{"ok":true,"version":"1.0.0","time":...,"name":"Lyb Analytics"}`

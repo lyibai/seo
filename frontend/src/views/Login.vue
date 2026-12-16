@@ -24,15 +24,17 @@
     <section class="login-form-wrap">
       <form class="login-form" @submit.prevent="submit">
         <h2>登录控制台</h2>
-        <div class="sub">使用管理员账号查看站点流量分析</div>
+        <div class="sub">{{ step === 'mfa' ? '请输入身份验证器中的 6 位动态码' : '使用管理员账号查看站点流量分析' }}</div>
         <div v-if="error" class="login-error">{{ error }}</div>
-        <div class="form-grid">
+        <div v-if="step === 'credentials'" class="form-grid">
           <MInput v-model="username" label="用户名" placeholder="admin" autocomplete="username" fluid />
           <MInput v-model="password" label="密码" type="password" placeholder="请输入密码" autocomplete="current-password" fluid />
           <MButton type="primary" html-type="submit" block size="large" :loading="loading" label="登录" />
         </div>
-        <div class="text-sm muted" style="margin-top: 20px">
-          忘记密码？登录服务器执行 <span class="mono">python3 backend/app.py reset-password</span>
+        <div v-else class="form-grid">
+          <MInput v-model="code" label="动态验证码" placeholder="6 位数字或恢复码" autocomplete="one-time-code" fluid />
+          <MButton type="primary" html-type="submit" block size="large" :loading="loading" label="验证并进入" />
+          <button type="button" class="link-btn" @click="backToCredentials">返回重新登录</button>
         </div>
       </form>
     </section>
@@ -50,6 +52,8 @@ import { ensureUser, loadSites, state } from '../store'
 
 const username = ref('')
 const password = ref('')
+const code = ref('')
+const step = ref('credentials')
 const loading = ref(false)
 const error = ref('')
 const route = useRoute()
@@ -57,11 +61,47 @@ const router = useRouter()
 
 onMounted(async () => {
   const u = await ensureUser()
-  if (u) router.replace('/')
+  if (u) {
+    router.replace('/')
+    return
+  }
+  if (state.mfaRequired) step.value = 'mfa'
 })
+
+function backToCredentials() {
+  step.value = 'credentials'
+  code.value = ''
+  error.value = ''
+}
+
+async function finishLogin(d) {
+  state.user = d.user
+  state.mfaRequired = false
+  state.booted = true
+  state.sitesLoaded = false
+  await loadSites(true).catch(() => {})
+  const next = typeof route.query.next === 'string' && route.query.next.startsWith('/') ? route.query.next : '/'
+  router.replace(next)
+}
 
 async function submit() {
   error.value = ''
+  if (step.value === 'mfa') {
+    if (!code.value.trim()) {
+      error.value = '请输入动态验证码'
+      return
+    }
+    loading.value = true
+    try {
+      const d = await api.post('/api/auth/mfa/verify', { code: code.value.trim() })
+      await finishLogin(d)
+    } catch (e) {
+      error.value = e.message || '验证失败'
+    } finally {
+      loading.value = false
+    }
+    return
+  }
   if (!username.value || !password.value) {
     error.value = '请输入用户名和密码'
     return
@@ -69,11 +109,13 @@ async function submit() {
   loading.value = true
   try {
     const d = await api.post('/api/auth/login', { username: username.value.trim(), password: password.value })
-    state.user = d.user
-    state.booted = true
-    await loadSites(true)
-    const next = typeof route.query.next === 'string' && route.query.next.startsWith('/') ? route.query.next : '/'
-    router.replace(next)
+    if (d.mfa_required) {
+      step.value = 'mfa'
+      code.value = ''
+      password.value = ''
+      return
+    }
+    await finishLogin(d)
   } catch (e) {
     error.value = e.message || '登录失败'
   } finally {

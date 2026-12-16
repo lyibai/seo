@@ -450,14 +450,15 @@ def build_stats(conn, site, params, filters=None):
     return out
 
 
-def site_activity(conn, site_id, since):
+def site_activity(conn, site_id, since, include_bots=False):
+    bot_clause = "" if include_bots else " AND is_bot = 0"
     row = conn.execute(
-        """SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, MAX(ts) AS last_ts
-           FROM pageviews WHERE site_id=? AND ts >= ? AND is_bot = 0""",
+        f"""SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, MAX(ts) AS last_ts
+            FROM pageviews WHERE site_id=? AND ts >= ?{bot_clause}""",
         (site_id, since),
     ).fetchone()
     last = conn.execute(
-        "SELECT MAX(ts) AS last_ts FROM pageviews WHERE site_id=? AND is_bot = 0", (site_id,)
+        f"SELECT MAX(ts) AS last_ts FROM pageviews WHERE site_id=?{bot_clause}", (site_id,)
     ).fetchone()["last_ts"]
     return {"pv": row["pv"], "uv": row["uv"], "last_ts": last}
 

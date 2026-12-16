@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import ai as ai_module  # noqa: E402
 import auth  # noqa: E402
 from auth import (  # noqa: E402
     LoginLimiter,
@@ -35,10 +36,19 @@ from auth import (  # noqa: E402
     create_session,
     delete_session,
     ensure_admin,
+    gen_recovery_codes,
+    gen_totp_secret,
+    get_session,
     get_session_user,
     hash_password,
+    password_ok,
     purge_expired_sessions,
+    set_session_mfa,
+    totp_uri,
+    use_recovery_code,
+    verify_credentials,
     verify_password,
+    verify_totp,
 )
 from collector import (  # noqa: E402
     GeoResolver,
@@ -77,6 +87,7 @@ ALLOW_ANY_ORIGIN = os.environ.get("SEO_ALLOW_ANY_ORIGIN", "") in ("1", "true", "
 
 login_limiter = LoginLimiter()
 collect_limiter = RateLimiter(rate=240, burst=80)
+batch_limiter = RateLimiter(rate=6000, burst=2000)
 login_limiter_user = LoginLimiter(max_failures=20, window=900)
 
 _geo = None
@@ -141,6 +152,8 @@ def api_health(ctx):
 
 @route("GET", r"/api/auth/me", False)
 def api_me(ctx):
+    if not ctx["user"]:
+        return {"user": None, "mfa_required": bool(ctx.get("mfa_required"))}
     return {"user": ctx["user"]}
 
 
@@ -153,19 +166,51 @@ def api_login(ctx):
     if login_limiter.blocked(ip) or login_limiter_user.blocked(username):
         raise ApiError(429, "尝试过于频繁，请 15 分钟后再试", "rate_limited")
     conn = ctx["conn"]
-    row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-    if not row or not verify_password(password, row["password_hash"]):
+    row, err = verify_credentials(conn, username, password)
+    if row is None:
         login_limiter.fail(ip)
         login_limiter_user.fail(username)
+        if err == "locked":
+            raise ApiError(429, "账号已被临时锁定，请 15 分钟后再试", "account_locked")
+        audit(conn, "login_failed", username, ip)
+        conn.commit()
         raise ApiError(401, "用户名或密码错误", "invalid_credentials")
     login_limiter.reset(ip)
     login_limiter_user.reset(username)
     purge_expired_sessions(conn)
-    token = create_session(conn, row["id"], ip, ctx["headers"].get("User-Agent", ""))
+    mfa = bool(row["totp_enabled"])
+    token = create_session(conn, row["id"], ip, ctx["headers"].get("User-Agent", ""), mfa_ok=0 if mfa else 1)
     audit(conn, "login", username, ip)
     conn.commit()
     ctx["set_cookie"] = make_cookie(token, ctx["is_https"], SESSION_TTL)
+    if mfa:
+        return {"mfa_required": True}
     return {"user": {"id": row["id"], "username": row["username"]}}
+
+
+@route("POST", r"/api/auth/mfa/verify", False)
+def api_mfa_verify(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    sess = get_session(conn, token)
+    if not sess:
+        raise ApiError(401, "请先登录", "unauthorized")
+    if sess["mfa_ok"]:
+        return {"user": sess["user"]}
+    uid = sess["user"]["id"]
+    row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    code = str(body.get("code") or "").strip()
+    if not verify_totp(row["totp_secret"], code):
+        if use_recovery_code(conn, uid, code):
+            audit(conn, "mfa_recovery_used", row["username"], ctx["ip"])
+            conn.commit()
+        else:
+            raise ApiError(401, "验证码不正确或已过期", "bad_code")
+    set_session_mfa(conn, token)
+    audit(conn, "mfa_verified", row["username"], ctx["ip"])
+    conn.commit()
+    return {"user": sess["user"]}
 
 
 @route("POST", r"/api/auth/logout", False)
@@ -182,12 +227,17 @@ def api_change_password(ctx):
     body = ctx["json"]()
     current = str(body.get("current_password") or "")
     new = str(body.get("new_password") or "")
-    if len(new) < 8:
+    ok, why = password_ok(new)
+    if not ok:
+        if why == "too_weak":
+            raise ApiError(400, "新密码不能是纯数字或纯字母，请混合字母与数字", "weak_password")
         raise ApiError(400, "新密码至少 8 位", "weak_password")
     conn = ctx["conn"]
     row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
     if not row or not verify_password(current, row["password_hash"]):
         raise ApiError(400, "当前密码不正确", "invalid_password")
+    if new == current:
+        raise ApiError(400, "新密码不能与当前密码相同", "same_password")
     conn.execute(
         "UPDATE users SET password_hash=?, updated_at=? WHERE id=?",
         (hash_password(new), now_ts(), row["id"]),
@@ -200,6 +250,171 @@ def api_change_password(ctx):
     return {"ok": True, "reauth": True}
 
 
+@route("POST", r"/api/auth/mfa/setup")
+def api_mfa_setup(ctx):
+    conn = ctx["conn"]
+    username = ctx["user"]["username"]
+    secret = gen_totp_secret()
+    return {"secret": secret, "uri": totp_uri(secret, username)}
+
+
+@route("POST", r"/api/auth/mfa/enable")
+def api_mfa_enable(ctx):
+    body = ctx["json"]()
+    secret = str(body.get("secret") or "").strip()
+    code = str(body.get("code") or "").strip()
+    if not secret or not verify_totp(secret, code):
+        raise ApiError(400, "验证码不正确", "bad_code")
+    conn = ctx["conn"]
+    conn.execute("UPDATE users SET totp_secret=?, totp_enabled=1, updated_at=? WHERE id=?",
+                 (secret, now_ts(), ctx["user"]["id"]))
+    conn.commit()
+    codes = gen_recovery_codes(conn, ctx["user"]["id"])
+    audit(conn, "mfa_enabled", ctx["user"]["username"], ctx["ip"])
+    conn.commit()
+    return {"ok": True, "recovery_codes": codes}
+
+
+@route("POST", r"/api/auth/mfa/disable")
+def api_mfa_disable(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
+    code = str(body.get("code") or "").strip()
+    if row["totp_enabled"] and not (verify_totp(row["totp_secret"], code) or use_recovery_code(conn, row["id"], code)):
+        raise ApiError(400, "验证码不正确", "bad_code")
+    conn.execute("UPDATE users SET totp_secret='', totp_enabled=0, updated_at=? WHERE id=?", (now_ts(), row["id"]))
+    conn.execute("DELETE FROM recovery_codes WHERE user_id=?", (row["id"],))
+    conn.commit()
+    audit(conn, "mfa_disabled", ctx["user"]["username"], ctx["ip"])
+    conn.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/auth/mfa/recovery")
+def api_mfa_recovery(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
+    if not row["totp_enabled"]:
+        raise ApiError(400, "尚未开启两步验证", "mfa_not_enabled")
+    code = str(body.get("code") or "").strip()
+    if not verify_totp(row["totp_secret"], code):
+        raise ApiError(400, "验证码不正确", "bad_code")
+    codes = gen_recovery_codes(conn, row["id"])
+    audit(conn, "mfa_recovery_regenerated", ctx["user"]["username"], ctx["ip"])
+    conn.commit()
+    return {"ok": True, "recovery_codes": codes}
+
+
+@route("GET", r"/api/auth/security")
+def api_security_status(ctx):
+    conn = ctx["conn"]
+    row = conn.execute("SELECT totp_enabled FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
+    left = conn.execute(
+        "SELECT COUNT(*) AS c FROM recovery_codes WHERE user_id=? AND used=0", (ctx["user"]["id"],)
+    ).fetchone()["c"]
+    return {"totp_enabled": bool(row and row["totp_enabled"]), "recovery_codes_left": left}
+
+
+# --------------------------------------------------------------------------- AI assistant
+
+@route("GET", r"/api/ai/config")
+def api_ai_config(ctx):
+    return ai_module.public_config(ctx["conn"])
+
+
+@route("PUT", r"/api/ai/config")
+def api_ai_config_put(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    cur = ai_module.get_settings(conn)
+    updates = {}
+    if "enabled" in body:
+        updates["enabled"] = "1" if body.get("enabled") else "0"
+    if "provider" in body:
+        prov = str(body.get("provider") or "custom").strip()
+        if prov not in ai_module.PROVIDERS:
+            raise ApiError(400, "未知的模型服务商", "invalid_provider")
+        updates["provider"] = prov
+        preset = ai_module.PROVIDERS[prov]
+        if body.get("base_url") is None or body.get("base_url") == "":
+            if preset.get("base_url"):
+                updates["base_url"] = preset["base_url"]
+        if body.get("model") is None or body.get("model") == "":
+            if preset.get("model"):
+                updates["model"] = preset["model"]
+    if "base_url" in body and str(body.get("base_url") or "").strip():
+        url = str(body["base_url"]).strip()
+        if not re.fullmatch(r"https?://[^\s]+", url):
+            raise ApiError(400, "接口地址必须以 http:// 或 https:// 开头", "invalid_base_url")
+        updates["base_url"] = url[:300]
+    if "model" in body:
+        updates["model"] = clean_text(body.get("model"), 100)
+    if "api_key" in body and str(body.get("api_key") or "").strip():
+        updates["api_key"] = str(body["api_key"]).strip()[:300]
+    if "temperature" in body:
+        try:
+            updates["temperature"] = str(max(0.0, min(2.0, float(body.get("temperature")))))
+        except Exception:
+            raise ApiError(400, "temperature 必须是 0–2 的数字", "invalid_temperature")
+    if "max_tokens" in body:
+        try:
+            mt = int(body.get("max_tokens") or 0)
+            updates["max_tokens"] = str(mt) if mt > 0 else ""
+        except Exception:
+            updates["max_tokens"] = ""
+    if "system_prompt" in body:
+        updates["system_prompt"] = str(body.get("system_prompt") or "")[:4000]
+    if "clear_key" in body and body.get("clear_key"):
+        updates["api_key"] = ""
+    ai_module.save_settings(conn, updates)
+    audit(conn, "ai_config_updated", ctx["user"]["username"], ",".join(sorted(updates.keys())))
+    conn.commit()
+    return ai_module.public_config(conn)
+
+
+@route("POST", r"/api/ai/test")
+def api_ai_test(ctx):
+    conn = ctx["conn"]
+    cfg = ai_module.get_settings(conn)
+    if not cfg.get("base_url") or not cfg.get("model"):
+        raise ApiError(400, "请先填写接口地址与模型名称", "ai_not_configured")
+    try:
+        res = ai_module.test_connection(cfg)
+    except RuntimeError as e:
+        raise ApiError(502, str(e), "ai_upstream_error")
+    return res
+
+
+@route("POST", r"/api/ai/chat")
+def api_ai_chat(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    cfg = ai_module.get_settings(conn)
+    if cfg.get("enabled") not in ("1", "true", "True"):
+        raise ApiError(403, "AI 助手未启用，请先在「设置 → AI 助手」中开启", "ai_disabled")
+    if not cfg.get("base_url") or not cfg.get("model"):
+        raise ApiError(503, "AI 助手尚未配置接口地址或模型", "ai_not_configured")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ApiError(400, "请提供对话消息", "no_messages")
+    site_hint = ""
+    site_param = body.get("site")
+    if site_param and site_param != "all":
+        site = get_site_by_id(conn, str(site_param))
+        if site:
+            site_hint = f"站点「{site['name']}」（ID {site['id']}，域名 {site['domain']}）"
+    try:
+        reply, usage, calls = ai_module.run_chat(conn, cfg, messages, site_hint=site_hint)
+    except RuntimeError as e:
+        raise ApiError(502, str(e), "ai_upstream_error")
+    audit(conn, "ai_chat", ctx["user"]["username"],
+          f"model={cfg.get('model')} calls={len(calls)}")
+    conn.commit()
+    return {"reply": reply, "calls": calls, "usage": usage, "model": cfg.get("model")}
+
+
 @route("GET", r"/api/sites")
 def api_sites(ctx):
     conn = ctx["conn"]
@@ -208,7 +423,8 @@ def api_sites(ctx):
     out = []
     for r in rows:
         s = row_to_site(r)
-        act = site_activity(conn, s["id"], since)
+        act = site_activity(conn, s["id"], since,
+                            include_bots=bool((s.get("settings") or {}).get("track_bots")))
         s["stats_7d"] = {"pv": act["pv"], "uv": act["uv"]}
         s["last_hit"] = act["last_ts"]
         s["active"] = bool(act["last_ts"] and act["last_ts"] > now_ts() - 86400)
@@ -375,7 +591,10 @@ def api_stats(ctx):
         v = query_param(qs, k, "")
         if v:
             filters[k] = v[:120]
-    bot = query_param(qs, "bot", "human")
+    default_bot = "human"
+    if site and (site.get("settings") or {}).get("track_bots"):
+        default_bot = "all"
+    bot = query_param(qs, "bot", default_bot)
     if bot in ("human", "bot", "all"):
         filters["bot"] = bot
     params = {
@@ -551,6 +770,91 @@ def api_collect(ctx):
     return {"_status": 204}
 
 
+@route("POST", r"/api/collect/batch", False)
+def api_collect_batch(ctx):
+    """Server-side ingest used by log shippers (ip-service and other non-JS sites).
+
+    Each hit: {"s": site token, "h": host, "p": path, "ts": unix seconds,
+               "ip": client ip, "ua": user-agent, "r": referrer, "ti": title}
+    """
+    if not batch_limiter.allow(ctx["ip"]):
+        return {"_status": 204}
+    raw = ctx["body"]
+    if not raw or len(raw) > MAX_PAYLOAD * 4:
+        raise ApiError(413, "payload too large", "too_large")
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        raise ApiError(400, "invalid json", "bad_request")
+    hits = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(hits, list):
+        raise ApiError(400, "hits array expected", "bad_request")
+    conn = ctx["conn"]
+    secret = ctx["secret"]
+    geo = geo_resolver()
+    ipaddress = None
+    accepted = 0
+    sites_cache = {}
+    for hit in hits[:500]:
+        if not isinstance(hit, dict):
+            continue
+        token = str(hit.get("s") or "")
+        site = sites_cache.get(token)
+        if site is None:
+            site = get_site_by_token(conn, token) if token else None
+            sites_cache[token] = site
+        if not site or site.get("archived") or (site.get("settings") or {}).get("enabled") is False:
+            continue
+        host = clean_text(hit.get("h"), 120).lower()
+        if host and not same_origin_or_allowed("https://" + host, site):
+            continue
+        ip = str(hit.get("ip") or "").strip()[:64]
+        if ipaddress is None:
+            import ipaddress as _ipaddress
+            ipaddress = _ipaddress
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            ip = ""
+        ua = str(hit.get("ua") or "")[:400]
+        payload_hit = {
+            "p": hit.get("p") or "/",
+            "h": host,
+            "ts": hit.get("ts"),
+            "r": hit.get("r") or "",
+            "ti": hit.get("ti") or "",
+            "lg": hit.get("lg") or "",
+            "pid": hit.get("pid"),
+        }
+        pv = build_pageview(site, payload_hit, ip, ua, {}, secret, geo)
+        pv["is_bot"] = 1 if is_bot(ua) else 0
+        if excluded_by_settings(site, pv["path"]):
+            continue
+        exists = conn.execute("SELECT 1 FROM pageviews WHERE id=?", (pv["id"],)).fetchone()
+        if exists:
+            continue
+        seen = conn.execute(
+            "SELECT 1 FROM pageviews WHERE site_id=? AND visitor_id=? LIMIT 1",
+            (site["id"], pv["visitor_id"]),
+        ).fetchone()
+        pv["is_new"] = 0 if seen else 1
+        conn.execute(
+            """INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path, title, hostname, referrer,
+                   ref_host, channel, country, region, city, device, browser, os, screen, lang,
+                   utm_source, utm_medium, utm_campaign, utm_term, utm_content,
+                   ip, ua, source_type, is_bot, is_new)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (pv["id"], pv["site_id"], pv["ts"], pv["visitor_id"], pv["session_id"], pv["path"], pv["title"],
+             pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"],
+             pv["device"], pv["browser"], pv["os"], pv["screen"], pv["lang"],
+             pv["utm_source"], pv["utm_medium"], pv["utm_campaign"], pv["utm_term"], pv["utm_content"],
+             pv["ip"], pv["ua"], pv["source_type"], pv["is_bot"], pv["is_new"]),
+        )
+        accepted += 1
+    conn.commit()
+    return {"ok": True, "accepted": accepted, "received": len(hits)}
+
+
 @route("GET", r"/api/visits")
 def api_visits(ctx):
     conn = ctx["conn"]
@@ -643,6 +947,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self._handle("PATCH")
 
+    def do_PUT(self):
+        self._handle("PUT")
+
     def do_DELETE(self):
         self._handle("DELETE")
 
@@ -673,6 +980,8 @@ class Handler(BaseHTTPRequestHandler):
             ip = client_ip(self.headers, self.client_address[0] if self.client_address else "")
             token = auth.parse_cookies(self.headers.get("Cookie", "")).get(SESSION_COOKIE)
             user = get_session_user(conn, token) if token else None
+            sess = get_session(conn, token) if (token and not user) else None
+            mfa_required = bool(sess and not sess["mfa_ok"])
             proto = (get_header(self.headers, "x-forwarded-proto", "") or "").split(",")[0].strip().lower()
             is_https = proto == "https" or bool(get_header(self.headers, "cf-visitor", "").find("https") >= 0)
 
@@ -683,13 +992,14 @@ class Handler(BaseHTTPRequestHandler):
                 "query": qs,
                 "match": [],
                 "user": user,
+                "mfa_required": mfa_required,
                 "is_https": is_https,
                 "body": b"",
                 "secret": None,
                 "method": method,
                 "path": path,
             }
-            ctx["secret"] = get_secret(conn) if path == "/api/collect" else None
+            ctx["secret"] = get_secret(conn) if path in ("/api/collect", "/api/collect/batch") else None
 
             def json_body(limit=MAX_PAYLOAD):
                 if not ctx["body"]:
@@ -717,7 +1027,7 @@ class Handler(BaseHTTPRequestHandler):
             _, auth_required, fn, mo = matched
 
             # CSRF guard for cookie-authenticated write operations
-            if auth_required and method in ("POST", "PATCH", "DELETE"):
+            if auth_required and method in ("POST", "PATCH", "PUT", "DELETE"):
                 origin = get_header(self.headers, "Origin", "")
                 host = get_header(self.headers, "Host", "")
                 if origin:
@@ -726,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not ctx["body"] and int(self.headers.get("Content-Length") or 0) > 0:
                     ctx["body"] = self._read_body()
 
-            if not ctx["body"] and method in ("POST", "PATCH") and path != "/api/auth/logout":
+            if not ctx["body"] and method in ("POST", "PATCH", "PUT") and path != "/api/auth/logout":
                 ctx["body"] = self._read_body()
 
             if auth_required and not user:
@@ -744,14 +1054,14 @@ class Handler(BaseHTTPRequestHandler):
                 extra = {}
                 if ctx.get("set_cookie"):
                     extra["Set-Cookie"] = ctx["set_cookie"]
-                if path == "/api/collect" or path.startswith("/api/"):
+                if path.startswith("/api/collect") or path.startswith("/api/"):
                     extra["Access-Control-Allow-Origin"] = "*"
                 self._send(result["_status"], b"", headers=extra)
                 return
             headers = {}
             if ctx.get("set_cookie"):
                 headers["Set-Cookie"] = ctx["set_cookie"]
-            if path == "/api/collect":
+            if path.startswith("/api/collect"):
                 headers["Access-Control-Allow-Origin"] = "*"
             self._send_json(200, result, headers=headers)
         except ApiError as e:

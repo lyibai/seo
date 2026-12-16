@@ -336,3 +336,143 @@ class ApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuthAndAiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["SEO_ALLOW_ANY_ORIGIN"] = "0"
+        os.environ["SEO_SECRET"] = "test-secret-2"
+        os.environ["SEO_QUIET"] = "1"
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test2.db")
+        db.init_db(cls.db_path)
+        conn = db.connect(cls.db_path)
+        auth.ensure_admin(conn, "admin", "AdminPass123")
+        conn.close()
+        cls.httpd = app_module.AnalyticsServer(("127.0.0.1", 0), app_module.Handler, cls.db_path)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.cj = CookieJar()
+        cls.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cls.cj))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.tmp.cleanup()
+
+    def request(self, method, path, data=None, headers=None, opener=None):
+        hdrs = dict(headers or {})
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(self.base + path, data=body, headers=hdrs, method=method)
+        try:
+            with (opener or self.opener).open(req) as resp:
+                raw = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                if "json" in ctype:
+                    return resp.status, json.loads(raw.decode())
+                return resp.status, raw.decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw.decode())
+            except Exception:
+                return e.code, raw.decode("utf-8", "replace")
+
+    def test_password_policy_and_totp(self):
+        self.assertFalse(auth.password_ok("short1")[0])
+        self.assertFalse(auth.password_ok("12345678")[0])
+        self.assertFalse(auth.password_ok("abcdefgh")[0])
+        self.assertTrue(auth.password_ok("goodPass123")[0])
+        secret = auth.gen_totp_secret()
+        self.assertTrue(auth.verify_totp(secret, auth.totp_now(secret)))
+        self.assertFalse(auth.verify_totp(secret, "000000"))
+        self.assertIn("otpauth://totp/", auth.totp_uri(secret, "admin"))
+
+    def test_mfa_flow_batch_collect_and_ai(self):
+        import ai as ai_module
+        st, _ = self.request("POST", "/api/auth/login", {"username": "admin", "password": "AdminPass123"})
+        self.assertEqual(st, 200)
+        # create a server-log tracked site
+        st, d = self.request("POST", "/api/sites", {"name": "IP Service", "domain": "ip.example.com",
+                                                    "aliases": ["v4.ip.example.com"],
+                                                    "settings": {"track_bots": True}})
+        self.assertEqual(st, 200)
+        site = d["site"]
+        token, sid = site["token"], site["id"]
+
+        # batch ingest (server-side log shipper payload)
+        now = int(time.time())
+        hits = {"hits": [
+            {"s": token, "h": "ip.example.com", "p": "/", "ts": now - 5, "ip": "203.0.113.9",
+             "ua": "curl/8.4.0", "r": "", "pid": "batchpid000001"},
+            {"s": token, "h": "v4.ip.example.com", "p": "/api/lookup", "ts": now - 4, "ip": "203.0.113.10",
+             "ua": CHROME_MAC, "r": "https://www.google.com/", "pid": "batchpid000002"},
+            {"s": token, "h": "evil.example.net", "p": "/", "ts": now - 3, "ip": "203.0.113.11",
+             "ua": CHROME_MAC, "pid": "batchpid000003"},
+        ]}
+        st, d = self.request("POST", "/api/collect/batch", hits)
+        self.assertEqual(st, 200)
+        self.assertEqual(d["accepted"], 2)
+        # replay is idempotent
+        st, d = self.request("POST", "/api/collect/batch", hits)
+        self.assertEqual(d["accepted"], 0)
+        # stats include script traffic because track_bots is on for this site
+        st, d = self.request("GET", f"/api/stats?site={sid}&days=7")
+        self.assertEqual(d["totals"]["pv"], 2)
+
+        # AI tools work against real data
+        conn = db.connect(self.db_path)
+        res = ai_module.run_tool(conn, "list_sites", {})
+        self.assertEqual(len(res["sites"]), 1)
+        res = ai_module.run_tool(conn, "get_overview", {"site": sid, "days": 7})
+        self.assertEqual(res["totals"]["pv"], 2)
+        res = ai_module.run_tool(conn, "compare_sites", {"days": 7})
+        self.assertEqual(res["sites"][0]["pv"], 2)
+        res = ai_module.run_tool(conn, "get_top_pages", {"site": sid, "days": 7})
+        self.assertTrue(res["pages"])
+        conn.close()
+
+        # AI config API (key masked) and disabled chat
+        st, cfg = self.request("GET", "/api/ai/config")
+        self.assertEqual(st, 200)
+        self.assertFalse(cfg["enabled"])
+        st, cfg = self.request("PUT", "/api/ai/config", {"enabled": True, "provider": "deepseek",
+                                                         "api_key": "sk-test-1234567890", "model": "deepseek-chat"})
+        self.assertEqual(st, 200)
+        self.assertTrue(cfg["has_key"])
+        self.assertNotIn("sk-test-1234567890", json.dumps(cfg))
+        st, d = self.request("POST", "/api/ai/chat", {"messages": [{"role": "user", "content": "hi"}]})
+        # upstream is unreachable/fake key in test env -> 502 rather than 500
+        self.assertIn(st, (502, 503))
+        st, cfg = self.request("PUT", "/api/ai/config", {"enabled": False})
+        self.assertFalse(cfg["enabled"])
+        st, d = self.request("POST", "/api/ai/chat", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(st, 403)
+
+        # enable MFA, re-login requires verification
+        st, d = self.request("POST", "/api/auth/mfa/setup")
+        self.assertEqual(st, 200)
+        secret = d["secret"]
+        st, d = self.request("POST", "/api/auth/mfa/enable", {"secret": secret, "code": auth.totp_now(secret)})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(d["recovery_codes"]), 10)
+
+        cj2 = CookieJar()
+        op2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
+        st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "AdminPass123"}, opener=op2)
+        self.assertEqual(st, 200)
+        self.assertTrue(d.get("mfa_required"))
+        st, d = self.request("GET", "/api/sites", opener=op2)
+        self.assertEqual(st, 401)
+        st, d = self.request("GET", "/api/auth/me", opener=op2)
+        self.assertTrue(d.get("mfa_required"))
+        st, d = self.request("POST", "/api/auth/mfa/verify", {"code": auth.totp_now(secret)}, opener=op2)
+        self.assertEqual(st, 200)
+        st, d = self.request("GET", "/api/sites", opener=op2)
+        self.assertEqual(st, 200)

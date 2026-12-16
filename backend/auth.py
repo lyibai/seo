@@ -1,14 +1,24 @@
-"""Password hashing, session cookies and login rate limiting (stdlib only)."""
+"""Password hashing, sessions, TOTP MFA, lockout and login rate limiting (stdlib only).
+
+Account authentication follows the reference implementation (lyibai/Ip-service,
+``app/auth.py``): PBKDF2-SHA256 password hashes, a password strength policy,
+RFC 6238 TOTP two-factor authentication with one-time recovery codes, and
+per-account lockout after repeated failures.
+"""
 import base64
 import hashlib
 import hmac
 import os
 import secrets
+import struct
 import time
 
 PBKDF2_ITERATIONS = 210_000
 SESSION_COOKIE = "seo_session"
 SESSION_TTL = 7 * 24 * 3600
+TOTP_ISSUER = "Lyb Analytics"
+LOCK_FAILURES = 5
+LOCK_SECONDS = 900
 
 
 def hash_password(password, iterations=PBKDF2_ITERATIONS):
@@ -34,6 +44,100 @@ def verify_password(password, stored):
         return False
 
 
+def password_ok(password):
+    """Password policy: at least 8 chars and not all digits / all letters."""
+    if not password or len(password) < 8:
+        return False, "too_short"
+    if password.isdigit() or password.isalpha():
+        return False, "too_weak"
+    return True, ""
+
+
+def gen_totp_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_at(secret, counter):
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return "%06d" % code
+
+
+def totp_now(secret, at=None):
+    return _totp_at(secret, int((at or time.time()) // 30))
+
+
+def verify_totp(secret, code, window=1, at=None):
+    if not secret or not code:
+        return False
+    code = str(code).strip().replace(" ", "").replace("-", "")
+    if not code.isdigit():
+        return False
+    base = int((at or time.time()) // 30)
+    for w in range(-window, window + 1):
+        if hmac.compare_digest(_totp_at(secret, base + w), code):
+            return True
+    return False
+
+
+def totp_uri(secret, account):
+    from urllib.parse import quote
+    label = quote(f"{TOTP_ISSUER}:{account}")
+    return ("otpauth://totp/%s?secret=%s&issuer=%s&algorithm=SHA1&digits=6&period=30"
+            % (label, secret, quote(TOTP_ISSUER)))
+
+
+def _code_hash(code):
+    return hashlib.sha256(("seo-recovery|" + str(code).strip().upper()).encode("utf-8")).hexdigest()
+
+
+def gen_recovery_codes(conn, user_id, count=10):
+    """Replace a user's recovery codes; returns the plaintext codes once."""
+    conn.execute("DELETE FROM recovery_codes WHERE user_id=?", (user_id,))
+    codes = []
+    for _ in range(count):
+        raw = secrets.token_hex(4).upper()
+        code = f"{raw[:4]}-{raw[4:]}"
+        codes.append(code)
+        conn.execute("INSERT INTO recovery_codes(user_id, code_hash) VALUES(?,?)", (user_id, _code_hash(code)))
+    conn.commit()
+    return codes
+
+
+def use_recovery_code(conn, user_id, code):
+    h = _code_hash(code)
+    row = conn.execute(
+        "SELECT id FROM recovery_codes WHERE user_id=? AND code_hash=? AND used=0", (user_id, h)
+    ).fetchone()
+    if not row:
+        return False
+    conn.execute("UPDATE recovery_codes SET used=1 WHERE id=?", (row["id"],))
+    conn.commit()
+    return True
+
+
+def verify_credentials(conn, username, password):
+    """Check username/password with DB-backed lockout (5 failures -> 15 min)."""
+    now = int(time.time())
+    row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    if not row:
+        return None, "invalid_credentials"
+    if row["locked_until"] and row["locked_until"] > now:
+        return None, "locked"
+    if not verify_password(password, row["password_hash"]):
+        fails = int(row["failed_logins"] or 0) + 1
+        locked = now + LOCK_SECONDS if fails >= LOCK_FAILURES else 0
+        conn.execute("UPDATE users SET failed_logins=?, locked_until=? WHERE id=?", (fails, locked, row["id"]))
+        conn.commit()
+        return None, "invalid_credentials"
+    conn.execute("UPDATE users SET failed_logins=0, locked_until=0, last_login=? WHERE id=?", (now, row["id"]))
+    conn.commit()
+    return row, None
+
+
 def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -54,22 +158,23 @@ def parse_cookies(header):
     return out
 
 
-def create_session(conn, user_id, ip="", user_agent=""):
+def create_session(conn, user_id, ip="", user_agent="", mfa_ok=1):
     token = new_session_token()
     now = int(time.time())
     conn.execute(
-        "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, user_agent) VALUES(?,?,?,?,?,?)",
-        (token_hash(token), user_id, now, now + SESSION_TTL, ip[:64], user_agent[:200]),
+        "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, user_agent, mfa_ok) VALUES(?,?,?,?,?,?,?)",
+        (token_hash(token), user_id, now, now + SESSION_TTL, ip[:64], user_agent[:200], 1 if mfa_ok else 0),
     )
     conn.commit()
     return token
 
 
-def get_session_user(conn, token):
+def get_session(conn, token):
+    """Return {"user": {...}, "mfa_ok": bool} for a valid session, else None."""
     if not token:
         return None
     row = conn.execute(
-        """SELECT s.user_id, s.expires_at, u.username
+        """SELECT s.user_id, s.expires_at, s.mfa_ok, u.username
            FROM sessions s JOIN users u ON u.id = s.user_id
            WHERE s.token_hash=?""",
         (token_hash(token),),
@@ -80,7 +185,21 @@ def get_session_user(conn, token):
         conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash(token),))
         conn.commit()
         return None
-    return {"id": row["user_id"], "username": row["username"]}
+    return {"user": {"id": row["user_id"], "username": row["username"]}, "mfa_ok": bool(row["mfa_ok"])}
+
+
+def get_session_user(conn, token, require_mfa=True):
+    sess = get_session(conn, token)
+    if not sess:
+        return None
+    if require_mfa and not sess["mfa_ok"]:
+        return None
+    return sess["user"]
+
+
+def set_session_mfa(conn, token):
+    conn.execute("UPDATE sessions SET mfa_ok=1 WHERE token_hash=?", (token_hash(token),))
+    conn.commit()
 
 
 def delete_session(conn, token):

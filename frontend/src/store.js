@@ -3,6 +3,7 @@ import { api } from './api'
 
 export const state = reactive({
   user: null,
+  mfaRequired: false,
   booted: false,
   sites: [],
   sitesLoaded: false,
@@ -17,6 +18,7 @@ export async function ensureUser() {
       .get('/api/auth/me')
       .then((d) => {
         state.user = d.user
+        state.mfaRequired = !!d.mfa_required
       })
       .catch(() => {
         state.user = null
@@ -55,6 +57,7 @@ export function removeSite(id) {
 
 export function logoutLocal() {
   state.user = null
+  state.mfaRequired = false
   state.booted = true
 }
 

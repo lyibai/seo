@@ -1,0 +1,15 @@
+[Unit]
+Description=Lyb Analytics log shipper (nginx JSON access log)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/seo-log-shipper/log_shipper.py --log /var/log/nginx/seo-ip-access.log --map /etc/seo-log-shipper/sites.json --state /var/lib/seo-log-shipper/state.json --endpoint https://seo.lyb-world.com/api/collect/batch --interval 2
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

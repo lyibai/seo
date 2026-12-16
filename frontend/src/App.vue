@@ -22,6 +22,9 @@
       <router-link to="/visits" class="nav-item">
         <Icon name="visits" /> 访问明细
       </router-link>
+      <router-link to="/assistant" class="nav-item">
+        <Icon name="sparkle" /> AI 助手
+      </router-link>
 
       <div class="nav-label">配置</div>
       <router-link to="/onboarding" class="nav-item">

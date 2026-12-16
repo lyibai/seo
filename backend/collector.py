@@ -288,10 +288,17 @@ def build_pageview(site, payload, ip, ua, headers, secret, geo):
     pid = payload.get("pid")
     if not (isinstance(pid, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,40}", pid)):
         pid = hashlib.sha256(f"{sid}|{path}|{time.time()}".encode()).hexdigest()[:24]
+    now = int(time.time())
+    try:
+        ts = int(payload.get("ts"))
+    except Exception:
+        ts = 0
+    if ts <= 0 or ts > now + 300 or ts < now - 400 * 86400:
+        ts = now
     return {
         "id": pid,
         "site_id": site["id"],
-        "ts": int(time.time()),
+        "ts": ts,
         "visitor_id": vid,
         "session_id": sid,
         "path": path,

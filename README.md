@@ -22,7 +22,9 @@
 | 机器人识别 | 常见爬虫 UA 自动标记 `is_bot`，默认排除在统计之外，可在明细中单独查看 |
 | 数据治理 | 按站点保留天数（1–1095 天）、单站点行数上限、后台定时清理、危险操作需输入 `DELETE` 确认 |
 | 接入友好 | 控制台生成嵌入代码；支持 HTML 嵌入、Nginx `sub_filter` 自动注入、SPA 单页、CDN/反代；提供批量接入脚本 |
-| 安全 | PBKDF2-SHA256 密码哈希、HttpOnly 会话 Cookie、登录限流、写操作 Origin 校验、CSP |
+| 服务端日志接入 | 无 JS 的 API 服务（如 ip-service）可用 Nginx JSON 访问日志 + `scripts/log_shipper.py` 批量上报，覆盖全部接口请求 |
+| AI 助手 | 内置只读数据分析助手：可配 DeepSeek / 小米 MiMo / 通义千问 / Kimi / Claude / OpenAI 等 OpenAI 或 Anthropic 兼容接口，自动调用统计工具回答流量问题 |
+| 账号安全 | PBKDF2-SHA256 密码哈希、密码强度策略、TOTP 两步验证与恢复码、连续失败锁定、HttpOnly 会话 Cookie、写操作 Origin 校验、CSP |
 | 运维简单 | systemd + Nginx + certbot 一键安装；SQLite 在线备份；`update.sh` 一键更新；也提供 Docker |
 
 ## 界面预览
@@ -38,6 +40,10 @@
 | 接入指南 | 移动端 |
 |---|---|
 | ![接入指南](./docs/screenshots/06-onboarding.png) | <img src="./docs/screenshots/08-mobile.png" width="280" /> |
+
+| AI 助手 | 设置（两步验证 / AI 配置） |
+|---|---|
+| ![AI 助手](./docs/screenshots/13-assistant.png) | ![设置](./docs/screenshots/12-settings.png) |
 
 ## 快速开始（本地）
 

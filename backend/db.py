@@ -22,7 +22,12 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    updated_at    INTEGER NOT NULL,
+    totp_secret   TEXT NOT NULL DEFAULT '',
+    totp_enabled  INTEGER NOT NULL DEFAULT 0,
+    failed_logins INTEGER NOT NULL DEFAULT 0,
+    locked_until  INTEGER NOT NULL DEFAULT 0,
+    last_login    INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -31,7 +36,21 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     ip         TEXT NOT NULL DEFAULT '',
-    user_agent TEXT NOT NULL DEFAULT ''
+    user_agent TEXT NOT NULL DEFAULT '',
+    mfa_ok     INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id   INTEGER NOT NULL,
+    code_hash TEXT NOT NULL,
+    used      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sites (
@@ -118,6 +137,16 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 # Idempotent additive migrations: existing databases are upgraded in place.
 MIGRATIONS = {
+    "users": [
+        ("totp_secret", "TEXT NOT NULL DEFAULT ''"),
+        ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("failed_logins", "INTEGER NOT NULL DEFAULT 0"),
+        ("locked_until", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_login", "INTEGER"),
+    ],
+    "sessions": [
+        ("mfa_ok", "INTEGER NOT NULL DEFAULT 1"),
+    ],
     "pageviews": [
         ("ip", "TEXT NOT NULL DEFAULT ''"),
         ("ua", "TEXT NOT NULL DEFAULT ''"),

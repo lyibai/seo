@@ -165,3 +165,102 @@ export function snippetFor(site) {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://seo.lyb-world.com'
   return `<script defer src="${origin}/t.js" data-site="${site.token}"></script>`
 }
+
+/* Minimal, safe Markdown renderer for assistant replies (escapes all HTML first). */
+export function renderMarkdown(src) {
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  let text = esc(src || '').replace(/\r\n/g, '\n')
+  const codeBlocks = []
+  text = text.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, body) => {
+    codeBlocks.push('<pre><code>' + body.replace(/\n$/, '') + '</code></pre>')
+    return `\u0000CODE${codeBlocks.length - 1}\u0000`
+  })
+  const lines = text.split('\n')
+  const out = []
+  let i = 0
+  let listType = null
+  const inline = (s) =>
+    s
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+  const closeList = () => {
+    if (listType) {
+      out.push(listType === 'ul' ? '</ul>' : '</ol>')
+      listType = null
+    }
+  }
+  const isTableSep = (s) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(s)
+  const splitRow = (s) => s.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
+  while (i < lines.length) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed) {
+      closeList()
+      i++
+      continue
+    }
+    const cb = trimmed.match(/^\u0000CODE(\d+)\u0000$/)
+    if (cb) {
+      closeList()
+      out.push(codeBlocks[Number(cb[1])])
+      i++
+      continue
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      closeList()
+      const level = Math.min(4, trimmed.match(/^#+/)[0].length + 1)
+      out.push(`<h${level}>${inline(trimmed.replace(/^#{1,6}\s+/, ''))}</h${level}>`)
+      i++
+      continue
+    }
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      closeList()
+      out.push('<hr>')
+      i++
+      continue
+    }
+    // table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      closeList()
+      const head = splitRow(trimmed)
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) {
+        rows.push(splitRow(lines[i]))
+        i++
+      }
+      let html = '<table><thead><tr>' + head.map((c) => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>'
+      html += rows.map((r) => '<tr>' + r.map((c) => `<td>${inline(c)}</td>`).join('') + '</tr>').join('')
+      html += '</tbody></table>'
+      out.push(html)
+      continue
+    }
+    // lists
+    const ul = trimmed.match(/^[-*•]\s+(.*)$/)
+    const ol = trimmed.match(/^\d+[.、)]\s+(.*)$/)
+    if (ul || ol) {
+      const want = ul ? 'ul' : 'ol'
+      if (listType !== want) {
+        closeList()
+        out.push(want === 'ul' ? '<ul>' : '<ol>')
+        listType = want
+      }
+      out.push(`<li>${inline((ul || ol)[1])}</li>`)
+      i++
+      continue
+    }
+    closeList()
+    const para = []
+    while (i < lines.length && lines[i].trim() && !/^#{1,6}\s+/.test(lines[i].trim()) &&
+           !/^([-*•]|\d+[.、)])\s+/.test(lines[i].trim()) && !/^\u0000CODE\d+\u0000$/.test(lines[i].trim()) &&
+           !(lines[i].trim().includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))) {
+      para.push(lines[i].trim())
+      i++
+    }
+    out.push('<p>' + para.map(inline).join('<br>') + '</p>')
+  }
+  closeList()
+  return out.join('')
+}

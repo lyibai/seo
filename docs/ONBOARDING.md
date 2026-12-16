@@ -144,6 +144,38 @@ curl -b cookies.txt -X PATCH https://seo.lyb-world.com/api/sites/<site_id> \
 | `spa` | bool | 预留 |
 | `track_bots` | bool | 设为 `false` 时机器人访问不落库（默认落库并标记） |
 
+## 8. 服务端日志接入（无 JS 的 API 站点）
+
+API 服务（如 ip-service 的各 `ip.*` 域名）无法运行浏览器脚本，可在 Nginx 层记录 JSON 访问日志，再由 `scripts/log_shipper.py` 批量上报到 `POST /api/collect/batch`：
+
+1）在 Nginx `http` 上下文（`/etc/nginx/conf.d/00-seo-log-format.conf`）定义日志格式：
+
+```nginx
+log_format seo_json escape=json '{"ts":"$time_iso8601","host":"$host","method":"$request_method","uri":"$uri","status":$status,"ip":"$remote_addr","xff":"$http_x_forwarded_for","ref":"$http_referer","ua":"$http_user_agent"}';
+```
+
+2）在该站点的 443 `server` 块内加：
+
+```nginx
+access_log /var/log/nginx/seo-ip-access.log seo_json;
+```
+
+3）在控制台创建站点（建议打开 `track_bots`，以纳入脚本/API 客户端流量），拿到 site token，写入映射文件 `/etc/seo-log-shipper/sites.json`：
+
+```json
+{"sites": {"ip.lyb-world.com": "wa_...", "v4.lyb-world.com": "wa_...", "v6.lyb-world.com": "wa_..."}}
+```
+
+4）运行采集守护进程（systemd 示例见 `deploy/log-shipper.service`）：
+
+```bash
+python3 scripts/log_shipper.py --log /var/log/nginx/seo-ip-access.log \
+  --map /etc/seo-log-shipper/sites.json --state /var/lib/seo-log-shipper/state.json \
+  --endpoint https://seo.lyb-world.com/api/collect/batch --interval 2
+```
+
+脚本按 inode + 字节偏移断点续读，支持日志轮转；每条命中带幂等 `pid`，重复上报不会重复计数。
+
 ## 7. 安全与隐私说明
 
 - 访客标识为浏览器本地随机 ID，不跨站点共享，不使用第三方 Cookie；不使用 site key 以外任何敏感信息。
