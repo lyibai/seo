@@ -6,7 +6,7 @@ import sqlite3
 import string
 import time
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS pageviews (
     country     TEXT NOT NULL DEFAULT '',
     region      TEXT NOT NULL DEFAULT '',
     city        TEXT NOT NULL DEFAULT '',
+    isp         TEXT NOT NULL DEFAULT '',
     device      TEXT NOT NULL DEFAULT 'desktop',
     browser     TEXT NOT NULL DEFAULT 'Other',
     os          TEXT NOT NULL DEFAULT 'Other',
@@ -135,6 +136,16 @@ CREATE TABLE IF NOT EXISTS events (
     ip         TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS geo_cache (
+    ip      TEXT PRIMARY KEY,
+    country TEXT NOT NULL DEFAULT '',
+    region  TEXT NOT NULL DEFAULT '',
+    city    TEXT NOT NULL DEFAULT '',
+    isp     TEXT NOT NULL DEFAULT '',
+    source  TEXT NOT NULL DEFAULT '',
+    ts      INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     ts     INTEGER NOT NULL,
@@ -150,6 +161,8 @@ CREATE INDEX IF NOT EXISTS idx_pv_site_path ON pageviews(site_id, path, ts);
 CREATE INDEX IF NOT EXISTS idx_pv_site_visitor ON pageviews(site_id, visitor_id, ts);
 CREATE INDEX IF NOT EXISTS idx_pv_site_session ON pageviews(site_id, session_id, ts);
 CREATE INDEX IF NOT EXISTS idx_pv_ts ON pageviews(ts);
+CREATE INDEX IF NOT EXISTS idx_pv_ip ON pageviews(ip);
+CREATE INDEX IF NOT EXISTS idx_pv_nogeo ON pageviews(country, ip);
 CREATE INDEX IF NOT EXISTS idx_ev_site_ts ON events(site_id, ts);
 CREATE INDEX IF NOT EXISTS idx_ev_site_name ON events(site_id, name, ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
@@ -175,6 +188,7 @@ MIGRATIONS = {
         ("source_type", "TEXT NOT NULL DEFAULT 'direct'"),
         ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
         ("is_new", "INTEGER NOT NULL DEFAULT 0"),
+        ("isp", "TEXT NOT NULL DEFAULT ''"),
     ],
     "events": [
         ("ip", "TEXT NOT NULL DEFAULT ''"),

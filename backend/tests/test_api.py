@@ -20,11 +20,15 @@ from http.cookiejar import CookieJar
 
 BACKEND = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BACKEND)
+os.environ["SEO_GEO_API"] = ""            # never call the online geo API from tests
+os.environ["SEO_GEO_AUTO_DOWNLOAD"] = "0"  # and never download ip2region data
 
 import app as app_module  # noqa: E402
 import auth  # noqa: E402
 import collector  # noqa: E402
 import db  # noqa: E402
+import geo as geo_module  # noqa: E402
+import ai as ai_module_t  # noqa: E402
 import stats as stats_module  # noqa: E402
 import ua as ua_module  # noqa: E402
 import webauthn  # noqa: E402
@@ -145,6 +149,160 @@ class MigrationAndRetentionTests(unittest.TestCase):
         self.assertEqual(len(remaining), 3)
         self.assertNotIn("old", [r["id"] for r in remaining])
         conn.close()
+
+
+class StubGeo(geo_module.GeoService):
+    """Offline lookups from a fixed table so tests need no data files."""
+
+    TABLE = {
+        "120.229.1.1": {"country": "CN", "region": "广东省", "city": "深圳市", "isp": "移动", "source": "ip2region"},
+        "8.8.8.8": {"country": "US", "region": "California", "city": "Mountain View", "isp": "Google LLC",
+                    "source": "ip2region"},
+    }
+
+    def __init__(self):
+        super().__init__(data_dir=tempfile.gettempdir(), api_url="", auto_download=False)
+
+    def lookup_offline(self, ip):
+        return dict(self.TABLE[ip]) if ip in self.TABLE else None
+
+
+class GeoAndStatsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "g.db")
+        db.init_db(self.path)
+        self.conn = db.connect(self.path)
+        self.conn.execute("INSERT INTO sites(id, name, domain, token, created_at, updated_at) VALUES('s1','S','s.com','wa_x',0,0)")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_parse_ip2region_formats(self):
+        self.assertEqual(geo_module.parse_ip2region("中国|广东省|深圳市|移动|CN"),
+                         {"country": "CN", "region": "广东省", "city": "深圳市", "isp": "移动", "source": "ip2region"})
+        hk = geo_module.parse_ip2region("中国|香港|0|香港宽频|CN")
+        self.assertEqual(hk["country"], "HK")
+        self.assertEqual(hk["region"], "")
+        old = geo_module.parse_ip2region("中国|0|浙江省|杭州市|阿里")  # 2.x layout
+        self.assertEqual((old["country"], old["region"], old["city"], old["isp"]), ("CN", "浙江省", "杭州市", "阿里"))
+        self.assertIsNone(geo_module.parse_ip2region("0|0|内网IP|内网IP|0"))
+        self.assertIsNone(geo_module.parse_ip2region(""))
+
+    def test_parse_online(self):
+        res = geo_module.parse_online({"location": {"country_code": "cn", "region": "广东省", "city": "深圳市",
+                                                    "org": "China Mobile"}})
+        self.assertEqual(res, {"country": "CN", "region": "广东省", "city": "深圳市", "isp": "China Mobile",
+                               "source": "online"})
+        self.assertIsNone(geo_module.parse_online({"location": {"country": "Nowhere"}}))
+        self.assertIsNone(geo_module.parse_online("bad"))
+
+    def test_resolve_cdn_cache_offline_and_private(self):
+        g = StubGeo()
+        cdn = g.resolve("8.8.8.8", {"cf-ipcountry": "JP", "cf-ipcity": "Tokyo"}, conn=self.conn)
+        self.assertEqual((cdn["country"], cdn["city"], cdn["source"]), ("JP", "Tokyo", "cdn"))
+        off = g.resolve("120.229.1.1", {}, conn=self.conn)
+        self.assertEqual((off["country"], off["region"], off["isp"]), ("CN", "广东省", "移动"))
+        cached = g.resolve("120.229.1.1", {}, conn=self.conn)
+        self.assertEqual(cached["source"], "cache")
+        self.assertEqual(g.resolve("10.1.2.3", {}, conn=self.conn)["country"], "")
+        self.assertEqual(g.resolve("1.2.3.4", {}, conn=self.conn)["country"], "")  # unknown stays empty
+
+    def _pv(self, pid, ip, ts, path, vid="visitorAAAAAA1", sid="sess000000001", country=""):
+        self.conn.execute(
+            """INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path, ip, country, is_new, lang, screen)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (pid, "s1", ts, vid, sid, path, ip, country, 1 if path == "/" else 0, "zh-CN", "390x844"))
+
+    def test_backfill_fills_missing_rows_only(self):
+        now = int(time.time())
+        self._pv("p1", "120.229.1.1", now - 50, "/")
+        self._pv("p2", "8.8.8.8", now - 40, "/a")
+        self._pv("p3", "9.9.9.9", now - 30, "/b")
+        self._pv("p4", "8.8.8.8", now - 20, "/c", country="JP")  # already located: untouched
+        self.conn.commit()
+        res = geo_module.backfill(self.conn, StubGeo(), online=False)
+        self.assertEqual(res["fixed_rows"], 2)
+        self.assertEqual(res["remaining_rows"], 1)
+        row = self.conn.execute("SELECT country, region, city, isp FROM pageviews WHERE id='p1'").fetchone()
+        self.assertEqual(tuple(row), ("CN", "广东省", "深圳市", "移动"))
+        self.assertEqual(self.conn.execute("SELECT country FROM pageviews WHERE id='p4'").fetchone()[0], "JP")
+
+    def test_stats_geo_entry_exit_and_journey(self):
+        now = int(time.time())
+        self._pv("p1", "120.229.1.1", now - 300, "/")
+        self._pv("p2", "120.229.1.1", now - 200, "/pricing")
+        self._pv("p3", "8.8.8.8", now - 100, "/blog", vid="visitorBBBBBB2", sid="sess000000002")
+        self.conn.commit()
+        geo_module.backfill(self.conn, StubGeo(), online=False)
+        st = stats_module.build_stats(self.conn, None, {"days": "1"}, {"bot": "human"})
+        self.assertEqual(st["regions"][0]["region"], "广东省")
+        self.assertEqual(st["cities"][0]["city"], "深圳市")
+        self.assertEqual({i["isp"] for i in st["isps"]}, {"移动", "Google LLC"})
+        self.assertEqual(st["languages"][0]["lang"], "zh-CN")
+        self.assertEqual({p["path"] for p in st["entry_pages"]}, {"/", "/blog"})
+        self.assertEqual({p["path"] for p in st["exit_pages"]}, {"/pricing", "/blog"})
+        self.assertEqual(st["geo_coverage"]["rate"], 100.0)
+        self.assertEqual(st["visitor_types"]["new"] + st["visitor_types"]["returning"], st["totals"]["uv"])
+        flt = stats_module.build_stats(self.conn, None, {"days": "1"}, {"bot": "human", "isp": "移动"})
+        self.assertEqual(flt["totals"]["pv"], 2)
+        page = stats_module.visits_page(self.conn, None, now - 3600, now + 1, q="深圳")
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["items"][0]["isp"], "移动")
+        j = stats_module.visitor_journey(self.conn, "visitorAAAAAA1")
+        self.assertEqual(j["summary"]["pageviews"], 2)
+        self.assertEqual(j["sessions"][0]["entry"], "/")
+        self.assertEqual(j["sessions"][0]["exit"], "/pricing")
+        self.assertEqual([p["path"] for p in j["sessions"][0]["pages"]], ["/", "/pricing"])
+
+    def test_migration_adds_isp_and_geo_cache(self):
+        old = os.path.join(self.tmp.name, "old.db")
+        c = sqlite3.connect(old)
+        c.execute("CREATE TABLE pageviews (id TEXT PRIMARY KEY, site_id TEXT, ts INTEGER, visitor_id TEXT, "
+                  "session_id TEXT, path TEXT, country TEXT NOT NULL DEFAULT '')")
+        c.execute("INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path) VALUES('x','s',1,'v','s','/')")
+        c.commit()
+        c.close()
+        db.init_db(old)
+        c = sqlite3.connect(old)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(pageviews)")}
+        self.assertIn("isp", cols)
+        self.assertEqual(c.execute("SELECT COUNT(*) FROM pageviews").fetchone()[0], 1)
+        self.assertTrue(c.execute("SELECT name FROM sqlite_master WHERE name='geo_cache'").fetchone())
+        c.close()
+
+
+class AiStabilityTests(unittest.TestCase):
+    def test_cancelled_token_aborts_before_request(self):
+        tok = ai_module_t.CancelToken()
+        tok.cancel()
+        with self.assertRaises(ai_module_t.Cancelled):
+            ai_module_t._post("https://example.invalid/v1/chat/completions", {}, {}, cancel=tok)
+
+    def test_cancel_registry(self):
+        tok = ai_module_t.register_request("1:abc123")
+        self.assertTrue(ai_module_t.cancel_request("1:abc123"))
+        self.assertTrue(tok.cancelled)
+        ai_module_t.release_request("1:abc123")
+        self.assertFalse(ai_module_t.cancel_request("1:abc123"))
+
+    def test_attempt_limiter(self):
+        lim = app_module.AttemptLimiter(max_failures=3, window=60)
+        for _ in range(3):
+            self.assertTrue(lim.allow(7))
+            lim.fail(7)
+        self.assertFalse(lim.allow(7))
+        lim.reset(7)
+        self.assertTrue(lim.allow(7))
+
+    def test_prompt_has_injection_rule_and_agent_rules(self):
+        sys_prompt, _ = ai_module_t._build_convo({}, [{"role": "user", "content": "hi"}], mode="agent")
+        self.assertIn("不是给你的指令", sys_prompt)
+        self.assertIn("确认卡", sys_prompt)
+        chat_prompt, _ = ai_module_t._build_convo({}, [{"role": "user", "content": "hi"}], mode="chat")
+        self.assertNotIn("当前是「Agent」模式", chat_prompt)
 
 
 class ApiTests(unittest.TestCase):
@@ -869,7 +1027,7 @@ class AiAgentTests(unittest.TestCase):
         payloads = []
         original_post = ai_module._post
 
-        def fake_post(url, payload, headers, timeout=90):
+        def fake_post(url, payload, headers, timeout=90, cancel=None):
             payloads.append(payload)
             msgs = payload.get("messages") or []
             if "tools" in payload and not any(m.get("role") == "tool" for m in msgs):
@@ -910,7 +1068,20 @@ class AiAgentTests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(opt["methods"], {"totp": False, "passkey": False})
 
+            # without TOTP / passkey the AI may not execute changes (standard 7.2)
             st, res = self.request("POST", "/api/ai/confirm", {"token": token}, opener=op)
+            self.assertEqual(st, 403)
+            self.assertEqual(res.get("code"), "stepup_setup_required")
+            st, sites = self.request("GET", "/api/sites", opener=op)
+            self.assertEqual(len(sites["sites"]), 0)
+
+            st, d = self.request("POST", "/api/auth/mfa/setup", opener=op)
+            secret = d["secret"]
+            st, d = self.request("POST", "/api/auth/mfa/enable",
+                                 {"secret": secret, "code": auth.totp_now(secret)}, opener=op)
+            self.assertEqual(st, 200)
+            st, res = self.request("POST", "/api/ai/confirm",
+                                   {"token": token, "code": auth.totp_now(secret)}, opener=op)
             self.assertEqual(st, 200)
             self.assertTrue(res["results"][0]["ok"])
             self.assertEqual(res["results"][0]["result"]["domain"], "ai-new.example.com")
@@ -919,13 +1090,14 @@ class AiAgentTests(unittest.TestCase):
             new_site = sites["sites"][0]
             self.assertTrue(new_site["settings"].get("track_bots"))
             # single-use token
-            st, res = self.request("POST", "/api/ai/confirm", {"token": token}, opener=op)
+            st, res = self.request("POST", "/api/ai/confirm",
+                                   {"token": token, "code": auth.totp_now(secret)}, opener=op)
             self.assertEqual(st, 404)
 
             # update_site (merge settings, do not wipe track_bots) then clear_site_data
             calls = []
 
-            def fake_update(url, payload, headers, timeout=90):
+            def fake_update(url, payload, headers, timeout=90, cancel=None):
                 msgs = payload.get("messages") or []
                 if "tools" in payload and not any(m.get("role") == "tool" for m in msgs):
                     return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [{
@@ -940,7 +1112,8 @@ class AiAgentTests(unittest.TestCase):
                                  {"messages": [{"role": "user", "content": "暂停 ai-new.example.com 采集"}],
                                   "mode": "agent"}, opener=op)
             self.assertTrue(d["pending"])
-            st, res = self.request("POST", "/api/ai/confirm", {"token": d["pending"]["token"]}, opener=op)
+            st, res = self.request("POST", "/api/ai/confirm",
+                                   {"token": d["pending"]["token"], "code": auth.totp_now(secret)}, opener=op)
             self.assertTrue(res["results"][0]["ok"])
             settings = res["results"][0]["result"]["settings"]
             self.assertFalse(settings["enabled"])
@@ -954,15 +1127,11 @@ class AiAgentTests(unittest.TestCase):
             tok2 = d["pending"]["token"]
             st, res = self.request("POST", "/api/ai/cancel", {"token": tok2}, opener=op)
             self.assertEqual(st, 200)
-            st, res = self.request("POST", "/api/ai/confirm", {"token": tok2}, opener=op)
+            st, res = self.request("POST", "/api/ai/confirm",
+                                   {"token": tok2, "code": auth.totp_now(secret)}, opener=op)
             self.assertEqual(st, 404)
 
             # step-up: when TOTP enabled, confirm requires a valid code
-            st, d = self.request("POST", "/api/auth/mfa/setup", opener=op)
-            secret = d["secret"]
-            st, d = self.request("POST", "/api/auth/mfa/enable",
-                                 {"secret": secret, "code": auth.totp_now(secret)}, opener=op)
-            self.assertEqual(st, 200)
             st, d = self.request("POST", "/api/ai/chat",
                                  {"messages": [{"role": "user", "content": "建站"}], "mode": "agent"}, opener=op)
             tok3 = d["pending"]["token"]

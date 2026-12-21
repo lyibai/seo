@@ -75,8 +75,10 @@ from db import (  # noqa: E402
     normalize_host,
     row_to_site,
 )
-from stats import build_stats, prune_data, resolve_range, site_activity, visits_page  # noqa: E402
+from stats import build_stats, prune_data, resolve_range, site_activity, visitor_journey, visits_page  # noqa: E402
 from ua import is_bot  # noqa: E402
+from geo import backfill as geo_backfill  # noqa: E402
+import ipaddress  # noqa: E402
 
 VERSION = "1.0.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -91,13 +93,46 @@ collect_limiter = RateLimiter(rate=240, burst=80)
 batch_limiter = RateLimiter(rate=6000, burst=2000)
 login_limiter_user = LoginLimiter(max_failures=20, window=900)
 
+
+class AttemptLimiter:
+    """N failed step-up verifications per user within a window -> locked."""
+
+    def __init__(self, max_failures=5, window=600):
+        self.max_failures = max_failures
+        self.window = window
+        self._fails = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key):
+        now = time.time()
+        items = [t for t in self._fails.get(key, []) if now - t < self.window]
+        self._fails[key] = items
+        return items
+
+    def allow(self, key):
+        with self._lock:
+            return len(self._recent(key)) < self.max_failures
+
+    def fail(self, key):
+        with self._lock:
+            self._recent(key).append(time.time())
+
+    def reset(self, key):
+        with self._lock:
+            self._fails.pop(key, None)
+
+
+ai_confirm_limiter = AttemptLimiter()
+
 _geo = None
 
 
-def geo_resolver():
+def geo_resolver(db_path=None):
     global _geo
     if _geo is None:
-        _geo = GeoResolver()
+        _geo = GeoResolver(db_path=db_path)
+    elif db_path and not _geo.service.db_path:
+        _geo.service.db_path = db_path
     return _geo
 
 
@@ -594,6 +629,8 @@ def api_ai_config_put(ctx):
     updates = {}
     if "enabled" in body:
         updates["enabled"] = "1" if body.get("enabled") else "0"
+    if "agent_enabled" in body:
+        updates["agent_enabled"] = "1" if body.get("agent_enabled") else "0"
     if "provider" in body:
         prov = str(body.get("provider") or "custom").strip()
         if prov not in ai_module.PROVIDERS:
@@ -670,23 +707,54 @@ def api_ai_chat(ctx):
     if not isinstance(messages, list) or not messages:
         raise ApiError(400, "请提供对话消息", "no_messages")
     mode = "chat" if body.get("mode") == "chat" else "agent"
+    if mode == "agent" and cfg.get("agent_enabled") not in ("1", "true", "True"):
+        mode = "chat"  # Agent switched off by the administrator: plain chat only
+    req_id = str(body.get("request_id") or "")[:64]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", req_id):
+        req_id = secrets.token_hex(8)
+    attach_names = [clean_text(n, 120) for n in (body.get("attachments") or []) if isinstance(n, str)][:5]
     site_hint = ""
     site_param = body.get("site")
     if site_param and site_param != "all":
         site = get_site_by_id(conn, str(site_param))
         if site:
             site_hint = f"站点「{site['name']}」（ID {site['id']}，域名 {site['domain']}）"
+    ai_module._GEO_SERVICE[0] = geo_resolver().service
+    cancel_key = f"{ctx['user']['id']}:{req_id}"
+    cancel = ai_module.register_request(cancel_key)
+    started = time.time()
     try:
         reply, usage, calls, pending = ai_module.run_chat(
-            conn, cfg, messages, site_hint=site_hint, mode=mode, user_id=ctx["user"]["id"]
+            conn, cfg, messages, site_hint=site_hint, mode=mode, user_id=ctx["user"]["id"], cancel=cancel
         )
+    except ai_module.Cancelled:
+        audit(conn, "ai_chat_stopped", ctx["user"]["username"],
+              f"provider={cfg.get('provider')} model={cfg.get('model')} mode={mode}")
+        conn.commit()
+        raise ApiError(409, "已停止生成", "ai_cancelled")
     except RuntimeError as e:
+        audit(conn, "ai_chat_failed", ctx["user"]["username"],
+              f"provider={cfg.get('provider')} model={cfg.get('model')} mode={mode}")
+        conn.commit()
         raise ApiError(502, str(e), "ai_upstream_error")
+    finally:
+        ai_module.release_request(cancel_key)
     audit(conn, "ai_chat", ctx["user"]["username"],
-          f"model={cfg.get('model')} mode={mode} calls={len(calls)} pending={bool(pending)}")
+          f"provider={cfg.get('provider')} model={cfg.get('model')} mode={mode} calls={len(calls)} "
+          f"pending={bool(pending)} attachments={len(attach_names)}"
+          + (f" files={','.join(attach_names)}" if attach_names else "")
+          + f" ms={int((time.time() - started) * 1000)}")
     conn.commit()
-    return {"reply": reply, "calls": calls, "usage": usage,
+    return {"reply": reply, "calls": calls, "usage": usage, "request_id": req_id,
             "model": cfg.get("model"), "mode": mode, "pending": pending}
+
+
+@route("POST", r"/api/ai/stop")
+def api_ai_stop(ctx):
+    body = ctx["json"]()
+    req_id = str(body.get("request_id") or "")[:64]
+    stopped = ai_module.cancel_request(f"{ctx['user']['id']}:{req_id}") if req_id else False
+    return {"ok": True, "stopped": stopped}
 
 
 @route("POST", r"/api/ai/upload")
@@ -821,6 +889,11 @@ def _ai_apply_action(conn, ctx, act):
                 "site_id": site["id"], "name": site["name"],
                 "deleted_pageviews": pv, "deleted_events": ev,
             }}
+        if tool == "backfill_geo":
+            svc = geo_resolver().service
+            res = geo_backfill(conn, svc, limit=20000, online=True)
+            audit(conn, "geo_backfill", user["username"], f"fixed_rows={res['fixed_rows']} (ai)")
+            return {**base, "ok": True, "result": res}
         raise ApiError(400, "不支持的操作", "unsupported_action")
     except ApiError as e:
         return {**base, "ok": False, "error": e.message}
@@ -870,6 +943,11 @@ def api_ai_confirm(ctx):
     urow = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     has_totp = bool(urow and urow["totp_enabled"])
     has_pk = bool(conn.execute("SELECT 1 FROM passkeys WHERE user_id=?", (uid,)).fetchone())
+    if not (has_totp or has_pk):
+        raise ApiError(403, "通过 AI 执行修改前，请先在「设置 → 账号安全」开启两步验证或添加通行密钥",
+                       "stepup_setup_required")
+    if not ai_confirm_limiter.allow(uid):
+        raise ApiError(429, "验证失败次数过多，请 10 分钟后再试", "too_many_attempts")
     proof = "none"
     code = str(body.get("code") or "").strip()
     if has_totp and code:
@@ -878,6 +956,9 @@ def api_ai_confirm(ctx):
         elif use_recovery_code(conn, uid, code):
             proof = "recovery_code"
         else:
+            ai_confirm_limiter.fail(uid)
+            audit(conn, "ai_stepup_failed", ctx["user"]["username"], "method=totp")
+            conn.commit()
             raise ApiError(400, "验证码不正确", "bad_code")
     elif has_pk and isinstance(body.get("credential"), dict):
         cred = body["credential"]
@@ -897,20 +978,26 @@ def api_ai_confirm(ctx):
         try:
             res = webauthn.verify_assertion(cred, rec["origin"], rec["rp_id"], dict(pk), challenge)
         except ValueError as e:
-            raise ApiError(400, str(e), "invalid_passkey")
+            ai_confirm_limiter.fail(uid)
+            audit(conn, "ai_stepup_failed", ctx["user"]["username"], "method=passkey")
+            conn.commit()
+            raise ApiError(400, str(e), "passkey_failed")
         conn.execute(
             "UPDATE passkeys SET sign_count=?, last_used_at=? WHERE id=?",
             (res["sign_count"], now_ts(), pk["id"]),
         )
         proof = "passkey"
-    elif has_totp or has_pk:
+    else:
         raise ApiError(400, "确认该操作需要验证身份：请输入动态验证码或使用通行密钥", "stepup_required")
     actions = ai_module.take_pending(conn, token, uid)
     if actions is None:
         raise ApiError(404, "操作已过期或不存在，请重新让 AI 生成", "action_expired")
+    ai_confirm_limiter.reset(uid)
+    audit(conn, "ai_stepup_verified", ctx["user"]["username"], f"method={proof}")
     results = [_ai_apply_action(conn, ctx, act) for act in actions]
     audit(conn, "ai_actions_confirmed", ctx["user"]["username"],
-          f"{sum(1 for r in results if r.get('ok'))}/{len(results)} ok via {proof}")
+          f"{sum(1 for r in results if r.get('ok'))}/{len(results)} ok via {proof}; "
+          + ", ".join(f"{r.get('tool')}={'ok' if r.get('ok') else 'fail'}" for r in results))
     conn.commit()
     return {"results": results, "verified_by": proof}
 
@@ -1094,7 +1181,8 @@ def api_stats(ctx):
         if not site:
             raise ApiError(404, "站点不存在", "not_found")
     filters = {}
-    for k in ("path", "country", "device", "browser", "os", "channel", "ref_host", "utm_source", "utm_campaign", "source_type"):
+    for k in ("path", "country", "region", "city", "isp", "device", "browser", "os", "channel", "ref_host",
+              "utm_source", "utm_campaign", "source_type", "lang"):
         v = query_param(qs, k, "")
         if v:
             filters[k] = v[:120]
@@ -1126,14 +1214,14 @@ def _export_query(conn, site, kind, start, end):
         header = ["time_utc", "site_id", "name", "path", "props", "country", "device", "browser", "ip", "visitor_id", "session_id"]
     else:
         rows = conn.execute(
-            """SELECT ts, site_id, path, title, hostname, referrer, ref_host, channel, source_type, country, region, city,
+            """SELECT ts, site_id, path, title, hostname, referrer, ref_host, channel, source_type, country, region, city, isp,
                       device, browser, os, screen, lang, utm_source, utm_medium, utm_campaign, utm_term,
                       utm_content, duration_ms, engaged, ip, is_bot, is_new, visitor_id, session_id
                FROM pageviews WHERE site_id=? AND ts>=? AND ts<? ORDER BY ts DESC LIMIT ?""",
             (site["id"], start, end, MAX_EXPORT_ROWS),
         ).fetchall()
         header = ["time_utc", "site_id", "path", "title", "hostname", "referrer", "ref_host", "channel", "source_type",
-                  "country", "region", "city", "device", "browser", "os", "screen", "lang", "utm_source", "utm_medium",
+                  "country", "region", "city", "isp", "device", "browser", "os", "screen", "lang", "utm_source", "utm_medium",
                   "utm_campaign", "utm_term", "utm_content", "duration_ms", "engaged", "ip", "is_bot", "is_new",
                   "visitor_id", "session_id"]
     buf = io.StringIO()
@@ -1230,7 +1318,7 @@ def api_collect(ctx):
         name = clean_text(payload.get("n") or payload.get("name"), 64)
         if not name:
             return {"_status": 204}
-        ev = build_event(site, payload, ip, ua, ctx["headers"], secret, geo)
+        ev = build_event(site, payload, ip, ua, ctx["headers"], secret, geo, conn=conn)
         if excluded_by_settings(site, ev["path"]):
             return {"_status": 204}
         conn.execute(
@@ -1246,7 +1334,7 @@ def api_collect(ctx):
         return {"_status": 204}
 
     # default: pageview
-    pv = build_pageview(site, payload, ip, ua, ctx["headers"], secret, geo)
+    pv = build_pageview(site, payload, ip, ua, ctx["headers"], secret, geo, conn=conn)
     if excluded_by_settings(site, pv["path"]):
         return {"_status": 204}
     if bot and (site.get("settings") or {}).get("track_bots") is False:
@@ -1262,12 +1350,12 @@ def api_collect(ctx):
     pv["is_new"] = 0 if seen else 1
     conn.execute(
         """INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path, title, hostname, referrer,
-               ref_host, channel, country, region, city, device, browser, os, screen, lang,
+               ref_host, channel, country, region, city, isp, device, browser, os, screen, lang,
                utm_source, utm_medium, utm_campaign, utm_term, utm_content,
                ip, ua, source_type, is_bot, is_new)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (pv["id"], pv["site_id"], pv["ts"], pv["visitor_id"], pv["session_id"], pv["path"], pv["title"],
-         pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"],
+         pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"], pv["isp"],
          pv["device"], pv["browser"], pv["os"], pv["screen"], pv["lang"],
          pv["utm_source"], pv["utm_medium"], pv["utm_campaign"], pv["utm_term"], pv["utm_content"],
          pv["ip"], pv["ua"], pv["source_type"], pv["is_bot"], pv["is_new"]),
@@ -1333,7 +1421,7 @@ def api_collect_batch(ctx):
             "lg": hit.get("lg") or "",
             "pid": hit.get("pid"),
         }
-        pv = build_pageview(site, payload_hit, ip, ua, {}, secret, geo)
+        pv = build_pageview(site, payload_hit, ip, ua, {}, secret, geo, conn=conn)
         pv["is_bot"] = 1 if is_bot(ua) else 0
         if excluded_by_settings(site, pv["path"]):
             continue
@@ -1347,12 +1435,12 @@ def api_collect_batch(ctx):
         pv["is_new"] = 0 if seen else 1
         conn.execute(
             """INSERT INTO pageviews(id, site_id, ts, visitor_id, session_id, path, title, hostname, referrer,
-                   ref_host, channel, country, region, city, device, browser, os, screen, lang,
+                   ref_host, channel, country, region, city, isp, device, browser, os, screen, lang,
                    utm_source, utm_medium, utm_campaign, utm_term, utm_content,
                    ip, ua, source_type, is_bot, is_new)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (pv["id"], pv["site_id"], pv["ts"], pv["visitor_id"], pv["session_id"], pv["path"], pv["title"],
-             pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"],
+             pv["hostname"], pv["referrer"], pv["ref_host"], pv["channel"], pv["country"], pv["region"], pv["city"], pv["isp"],
              pv["device"], pv["browser"], pv["os"], pv["screen"], pv["lang"],
              pv["utm_source"], pv["utm_medium"], pv["utm_campaign"], pv["utm_term"], pv["utm_content"],
              pv["ip"], pv["ua"], pv["source_type"], pv["is_bot"], pv["is_new"]),
@@ -1399,6 +1487,77 @@ def api_visits(ctx):
     )
     data["range"] = {"start": rng["start"], "end": rng["end"]}
     return data
+
+
+@route("GET", r"/api/visitor")
+def api_visitor(ctx):
+    qs = ctx["query"]
+    vid = query_param(qs, "id", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,40}", vid):
+        raise ApiError(400, "访客标识无效", "bad_visitor")
+    site_param = query_param(qs, "site", "all")
+    site_id = None
+    if site_param and site_param != "all":
+        site = get_site_by_id(ctx["conn"], site_param)
+        if not site:
+            raise ApiError(404, "站点不存在", "not_found")
+        site_id = site["id"]
+    return visitor_journey(ctx["conn"], vid, site_id)
+
+
+@route("GET", r"/api/geo/status")
+def api_geo_status(ctx):
+    conn = ctx["conn"]
+    st = geo_resolver().service.status()
+    row = conn.execute(
+        """SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN country = '' AND ip != '' THEN 1 ELSE 0 END) AS missing,
+                  SUM(CASE WHEN ip = '' THEN 1 ELSE 0 END) AS no_ip
+           FROM pageviews"""
+    ).fetchone()
+    st["rows"] = {"total": row["total"] or 0, "missing": row["missing"] or 0, "no_ip": row["no_ip"] or 0}
+    return st
+
+
+@route("GET", r"/api/geo/lookup")
+def api_geo_lookup(ctx):
+    ip = query_param(ctx["query"], "ip", "").strip()[:64]
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        raise ApiError(400, "请输入有效的 IP 地址", "bad_ip")
+    svc = geo_resolver().service
+    res = svc.lookup_offline(ip)
+    source = "offline"
+    if not res and query_param(ctx["query"], "online", "1") != "0":
+        res = svc.lookup_online(ip)
+        source = "online"
+    if res:
+        svc.cache_put(ctx["conn"], ip, res)
+        ctx["conn"].commit()
+    return {"ip": ip, "found": bool(res), "source": source if res else "", "location": res or {}}
+
+
+@route("POST", r"/api/geo/backfill")
+def api_geo_backfill(ctx):
+    conn = ctx["conn"]
+    svc = geo_resolver().service
+    if not svc.status()["ip2region_v4"]["exists"]:
+        svc.ensure_data(force=False)
+    res = geo_backfill(conn, svc, limit=20000, online=True)
+    audit(conn, "geo_backfill", ctx["user"]["username"],
+          f"fixed_rows={res['fixed_rows']} queued={res['queued_online']} remaining={res['remaining_rows']}")
+    conn.commit()
+    return {"ok": True, **res}
+
+
+@route("POST", r"/api/geo/update-db")
+def api_geo_update_db(ctx):
+    svc = geo_resolver().service
+    svc.ensure_data(force=True)
+    audit(ctx["conn"], "geo_update_db", ctx["user"]["username"], "ip2region refresh requested")
+    ctx["conn"].commit()
+    return {"ok": True, "message": "已在后台下载最新 IP 离线库，完成后自动生效"}
 
 
 @route("POST", r"/api/sites/([a-z0-9]{4,16})/clear")
@@ -1727,6 +1886,31 @@ def cmd_serve(args):
             time.sleep(1800)
 
     threading.Thread(target=_retention_loop, name="retention", daemon=True).start()
+
+    geo_svc = geo_resolver(db_path).service
+    geo_svc.ensure_data()
+
+    def _geo_backfill_loop():
+        # Fill historical rows that were stored before a geo source was available.
+        time.sleep(5)
+        for _ in range(120):  # wait up to ~10 min for a first download
+            if geo_svc.status()["ip2region_v4"]["exists"]:
+                break
+            time.sleep(5)
+        while True:
+            try:
+                c = connect(db_path)
+                res = geo_backfill(c, geo_svc, limit=20000, online=True)
+                c.close()
+                if res["fixed_rows"] or res["queued_online"]:
+                    print(f"geo backfill: fixed_rows={res['fixed_rows']} queued={res['queued_online']} "
+                          f"remaining={res['remaining_rows']}", flush=True)
+            except Exception as exc:
+                print(f"geo backfill error: {exc}", flush=True)
+            geo_svc.ensure_data()
+            time.sleep(3600)
+
+    threading.Thread(target=_geo_backfill_loop, name="geo-backfill", daemon=True).start()
     httpd = AnalyticsServer((args.host, args.port), Handler, db_path)
     print(f"Lyb Analytics {VERSION} listening on http://{args.host}:{args.port} (db={db_path})", flush=True)
 
@@ -1833,6 +2017,34 @@ def cmd_prune(args):
     conn.close()
 
 
+def cmd_backfill_geo(args):
+    init_db(args.db)
+    svc = geo_resolver(args.db).service
+    if args.download:
+        print("downloading ip2region data…", flush=True)
+        svc.ensure_data(force=True, wait=True)
+    conn = connect(args.db)
+    total = {"fixed_rows": 0, "queued_online": 0}
+    while True:
+        res = geo_backfill(conn, svc, limit=20000, online=not args.offline_only)
+        total["fixed_rows"] += res["fixed_rows"]
+        total["queued_online"] += res["queued_online"]
+        if res["fixed_rows"] == 0:
+            break
+    conn.close()
+    if total["queued_online"]:
+        print(f"waiting for {total['queued_online']} online lookups…", flush=True)
+        deadline = time.time() + max(10, args.wait)
+        while time.time() < deadline and svc.status()["queue"]:
+            time.sleep(1)
+    st = svc.status()
+    conn = connect(args.db)
+    remaining = conn.execute("SELECT COUNT(*) FROM pageviews WHERE country='' AND ip != ''").fetchone()[0]
+    conn.close()
+    print(json.dumps({**total, "remaining_rows": remaining, "online_ok": st["online_ok"],
+                      "online_fail": st["online_fail"]}, ensure_ascii=False))
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="lyb-analytics", description="Lyb Analytics backend")
     p.add_argument("--db", default=default_db_path(), help="SQLite database path (default: SEO_DB or ./data/analytics.db)")
@@ -1871,6 +2083,12 @@ def build_parser():
     pr = sub.add_parser("prune", help="delete data older than N days")
     pr.add_argument("--days", type=int, default=365)
     pr.set_defaults(func=cmd_prune)
+
+    g = sub.add_parser("backfill-geo", help="fill country/region/city/ISP for stored visits")
+    g.add_argument("--download", action="store_true", help="download / refresh the ip2region data first")
+    g.add_argument("--offline-only", action="store_true", help="do not call the online lookup API")
+    g.add_argument("--wait", type=int, default=120, help="seconds to wait for queued online lookups")
+    g.set_defaults(func=cmd_backfill_geo)
     return p
 
 

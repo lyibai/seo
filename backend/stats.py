@@ -8,7 +8,8 @@ from collector import mask_ip
 DAY = 86400
 HOUR = 3600
 
-FILTER_KEYS = ("path", "country", "device", "browser", "os", "channel", "ref_host", "utm_source", "utm_campaign")
+FILTER_KEYS = ("path", "country", "region", "city", "isp", "device", "browser", "os", "channel", "ref_host",
+               "utm_source", "utm_campaign", "source_type", "lang")
 EVENT_FILTER_KEYS = ("path", "country", "device", "browser")
 
 
@@ -294,7 +295,7 @@ def _realtime(conn, site_id):
     ).fetchall()
     recent_args = [now - 30 * 60, now + 1] + ([site_id] if site_id else []) + [30]
     recent = conn.execute(
-        f"""SELECT ts, site_id, path, title, country, city, device, browser, os, channel, source_type
+        f"""SELECT ts, site_id, path, title, country, region, city, isp, device, browser, os, channel, source_type
             FROM pageviews WHERE ts >= ? AND ts < ? AND is_bot = 0{site_clause}
             ORDER BY ts DESC LIMIT ?""",
         recent_args,
@@ -356,7 +357,7 @@ def _top_ips(conn, site_id, start, end, filters, limit=15):
     where, args = _where(site_id, start, end, filters)
     rows = conn.execute(
         f"""SELECT ip, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, MAX(ts) AS last_ts,
-                   MAX(country) AS country, MAX(city) AS city
+                   MAX(country) AS country, MAX(region) AS region, MAX(city) AS city, MAX(isp) AS isp
             FROM pageviews WHERE {where} AND ip != ''
             GROUP BY ip ORDER BY pv DESC LIMIT ?""",
         args + [limit],
@@ -368,8 +369,65 @@ def _top_ips(conn, site_id, start, end, filters, limit=15):
         "uv": r["uv"],
         "last_ts": r["last_ts"],
         "country": r["country"],
+        "region": r["region"],
         "city": r["city"],
+        "isp": r["isp"],
     } for r in rows]
+
+
+def _geo_breakdown(conn, site_id, start, end, filters, level, limit=30):
+    """Province (level=region) or city breakdown, keeping the country for labels."""
+    where, args = _where(site_id, start, end, filters)
+    cols = "country, region" if level == "region" else "country, region, city"
+    rows = conn.execute(
+        f"""SELECT {cols}, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv
+            FROM pageviews WHERE {where} AND {level} != ''
+            GROUP BY {cols} ORDER BY pv DESC LIMIT ?""",
+        args + [limit],
+    ).fetchall()
+    total = sum(r["pv"] for r in rows) or 1
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["share"] = round(r["pv"] / total * 100.0, 1)
+        out.append(d)
+    return out
+
+
+def _entry_exit(conn, site_id, start, end, filters, limit=15):
+    """First / last page of every session in range (needs SQLite >= 3.25 window functions)."""
+    where, args = _where(site_id, start, end, filters)
+    out = {}
+    for key, order in (("entry_pages", "ASC"), ("exit_pages", "DESC")):
+        try:
+            rows = conn.execute(
+                f"""SELECT path, COUNT(*) AS sessions FROM (
+                        SELECT path, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY ts {order}) AS rn
+                        FROM pageviews WHERE {where})
+                    WHERE rn = 1 GROUP BY path ORDER BY sessions DESC LIMIT ?""",
+                args + [limit],
+            ).fetchall()
+        except Exception:
+            rows = []
+        total = sum(r["sessions"] for r in rows) or 1
+        out[key] = [{"path": r["path"], "sessions": r["sessions"],
+                     "share": round(r["sessions"] / total * 100.0, 1)} for r in rows]
+    return out
+
+
+def _geo_coverage(conn, site_id, start, end, filters):
+    where, args = _where(site_id, start, end, filters)
+    row = conn.execute(
+        f"""SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN country != '' THEN 1 ELSE 0 END) AS located,
+                   SUM(CASE WHEN ip = '' THEN 1 ELSE 0 END) AS no_ip
+            FROM pageviews WHERE {where}""",
+        args,
+    ).fetchone()
+    total = row["total"] or 0
+    located = row["located"] or 0
+    return {"total": total, "located": located, "unknown": total - located, "no_ip": row["no_ip"] or 0,
+            "rate": round(located / total * 100.0, 1) if total else None}
 
 
 def build_stats(conn, site, params, filters=None):
@@ -410,13 +468,23 @@ def build_stats(conn, site, params, filters=None):
         "channels": _group_breakdown(conn, site_id, start, end, filters, "channel", 20, non_empty=False),
         "source_types": _group_breakdown(conn, site_id, start, end, filters, "source_type", 10, non_empty=False),
         "countries": _group_breakdown(conn, site_id, start, end, filters, "country", 60),
-        "cities": _group_breakdown(conn, site_id, start, end, filters, "city", 30),
+        "cities": _geo_breakdown(conn, site_id, start, end, filters, "city", 30),
+        "regions": _geo_breakdown(conn, site_id, start, end, filters, "region", 30),
+        "isps": _group_breakdown(conn, site_id, start, end, filters, "isp", 20),
+        "languages": _group_breakdown(conn, site_id, start, end, filters, "lang", 20),
+        "screens": _group_breakdown(conn, site_id, start, end, filters, "screen", 15),
+        "geo_coverage": _geo_coverage(conn, site_id, start, end, filters),
         "devices": _group_breakdown(conn, site_id, start, end, filters, "device", 10),
         "browsers": _group_breakdown(conn, site_id, start, end, filters, "browser", 20),
         "os": _group_breakdown(conn, site_id, start, end, filters, "os", 20),
         "events": _event_breakdown(conn, site_id, start, end, filters, 50),
         "top_ips": _top_ips(conn, site_id, start, end, filters, 15),
         "realtime": _realtime(conn, site_id),
+    }
+    out.update(_entry_exit(conn, site_id, start, end, filters))
+    out["visitor_types"] = {
+        "new": totals["new_visitors"],
+        "returning": max(0, totals["uv"] - totals["new_visitors"]),
     }
 
     where, args = _where(site_id, start, end, filters)
@@ -478,13 +546,15 @@ def visits_page(conn, site_id, start, end, q="", bot="human", limit=50, offset=0
     q = (q or "").strip()[:120]
     if q:
         like = "%" + q.replace("%", "\\%").replace("_", "\\_") + "%"
-        clauses.append("(p.path LIKE ? ESCAPE '\\' OR p.ip LIKE ? ESCAPE '\\' OR p.ref_host LIKE ? ESCAPE '\\' OR p.browser LIKE ? ESCAPE '\\' OR p.title LIKE ? ESCAPE '\\' OR p.country LIKE ? ESCAPE '\\')")
-        args += [like] * 6
+        cols = ("path", "ip", "ref_host", "browser", "title", "country", "region", "city", "isp", "os")
+        clauses.append("(" + " OR ".join(f"p.{c} LIKE ? ESCAPE '\\'" for c in cols) + ")")
+        args += [like] * len(cols)
     where = " AND ".join(clauses)
     total = conn.execute(f"SELECT COUNT(*) AS c FROM pageviews p WHERE {where}", args).fetchone()["c"]
     rows = conn.execute(
         f"""SELECT p.ts, p.site_id, COALESCE(s.name, p.site_id) AS site_name, p.ip, p.path, p.title,
-                   p.referrer, p.ref_host, p.channel, p.source_type, p.country, p.region, p.city,
+                   p.referrer, p.ref_host, p.channel, p.source_type, p.country, p.region, p.city, p.isp,
+                   p.lang, p.screen,
                    p.device, p.os, p.browser, p.ua, p.is_bot, p.is_new, p.duration_ms,
                    p.visitor_id, p.session_id, p.utm_source, p.utm_medium, p.utm_campaign
             FROM pageviews p LEFT JOIN sites s ON s.id = p.site_id
@@ -533,3 +603,62 @@ def prune_data(conn, default_retention_days=365, max_rows_per_site=300_000, hard
     conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
     conn.commit()
     return {"pageviews": removed_pv, "events": removed_ev}
+
+
+def visitor_journey(conn, visitor_id, site_id=None, limit=200):
+    """All pageviews / events of one anonymous visitor, grouped by session (newest first)."""
+    args = [visitor_id]
+    site_clause = ""
+    if site_id:
+        site_clause = " AND site_id = ?"
+        args.append(site_id)
+    rows = conn.execute(
+        f"""SELECT ts, site_id, session_id, path, title, ref_host, channel, country, region, city, isp,
+                   device, os, browser, screen, lang, duration_ms, ip, is_bot, utm_source, utm_campaign
+            FROM pageviews WHERE visitor_id = ?{site_clause} ORDER BY ts DESC LIMIT ?""",
+        args + [max(1, min(500, int(limit)))],
+    ).fetchall()
+    events = conn.execute(
+        f"""SELECT ts, session_id, name, path, props FROM events
+            WHERE visitor_id = ?{site_clause} ORDER BY ts DESC LIMIT 200""",
+        args,
+    ).fetchall()
+    sessions = {}
+    order = []
+    for r in rows:
+        d = dict(r)
+        d["ip_masked"] = mask_ip(d.get("ip") or "")
+        sid = d["session_id"]
+        if sid not in sessions:
+            sessions[sid] = {"session_id": sid, "pages": [], "events": [], "start": d["ts"], "end": d["ts"],
+                             "duration_ms": 0, "entry": "", "exit": d["path"], "source": d["ref_host"] or d["channel"]}
+            order.append(sid)
+        s = sessions[sid]
+        s["pages"].append(d)
+        s["start"] = min(s["start"], d["ts"])
+        s["duration_ms"] += d["duration_ms"] or 0
+        s["entry"] = d["path"]
+        if d["ref_host"] or d["channel"]:
+            s["source"] = d["ref_host"] or d["channel"]
+    for e in events:
+        if e["session_id"] in sessions:
+            sessions[e["session_id"]]["events"].append(dict(e))
+    for s in sessions.values():
+        s["pages"].reverse()
+        s["events"].reverse()
+        s["pageviews"] = len(s["pages"])
+    first = rows[-1] if rows else None
+    last = rows[0] if rows else None
+    summary = None
+    if rows:
+        summary = {
+            "visitor_id": visitor_id,
+            "first_seen": first["ts"],
+            "last_seen": last["ts"],
+            "pageviews": len(rows),
+            "sessions": len(order),
+            "country": last["country"], "region": last["region"], "city": last["city"], "isp": last["isp"],
+            "device": last["device"], "os": last["os"], "browser": last["browser"],
+            "screen": last["screen"], "lang": last["lang"],
+        }
+    return {"summary": summary, "sessions": [sessions[k] for k in order]}

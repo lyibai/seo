@@ -185,35 +185,14 @@ def same_origin_or_allowed(origin_or_ref, site, allow_any=False):
 
 
 class GeoResolver:
-    """Country/region/city from CDN headers or an optional MaxMind mmdb (geoip2)."""
+    """Backwards-compatible facade over :class:`geo.GeoService`."""
 
-    def __init__(self, db_path=None):
-        self.reader = None
-        self.db_path = db_path or os.environ.get("GEOIP_DB", "")
-        if self.db_path and os.path.exists(self.db_path):
-            try:
-                import geoip2.database  # type: ignore
-                self.reader = geoip2.database.Reader(self.db_path)
-            except Exception:
-                self.reader = None
+    def __init__(self, db_path=None, service=None):
+        from geo import GeoService
+        self.service = service or GeoService(db_path=db_path)
 
-    def resolve(self, ip, headers):
-        country = clean_text(get_header(headers, "cf-ipcountry") or get_header(headers, "x-vercel-ip-country"), 8).upper()
-        region = clean_text(unquote(get_header(headers, "cf-region") or get_header(headers, "x-vercel-ip-country-region")), 80)
-        city = clean_text(unquote(get_header(headers, "cf-ipcity") or get_header(headers, "x-vercel-ip-city")), 80)
-        if country and country not in ("XX", "T1"):
-            return {"country": country, "region": region, "city": city}
-        if self.reader and ip and is_public_ip(ip):
-            try:
-                r = self.reader.city(ip)
-                return {
-                    "country": (r.country.iso_code or "").upper(),
-                    "region": r.subdivisions.most_specific.name or "",
-                    "city": r.city.name or "",
-                }
-            except Exception:
-                pass
-        return {"country": "", "region": "", "city": ""}
+    def resolve(self, ip, headers, conn=None):
+        return self.service.resolve(ip, headers, conn=conn)
 
 
 def daily_salt(secret, day=None):
@@ -263,7 +242,7 @@ def session_id_from(visitor, payload):
     return hashlib.sha256(f"{visitor}|{bucket}".encode()).hexdigest()[:16]
 
 
-def build_pageview(site, payload, ip, ua, headers, secret, geo):
+def build_pageview(site, payload, ip, ua, headers, secret, geo, conn=None):
     ua_info = parse_ua(ua)
     tracked = parse_tracking_url(payload.get("u") or "")
     path = clean_path(payload.get("p") or tracked["path"])
@@ -277,7 +256,7 @@ def build_pageview(site, payload, ip, ua, headers, secret, geo):
             utms[k] = clean_text(str(payload[k]), 120).lower()
     vid = visitor_id(secret, site["id"], ip, ua, client_vid=payload.get("vid"))
     sid = session_id_from(vid, payload)
-    geo_info = geo.resolve(ip, headers)
+    geo_info = geo.resolve(ip, headers, conn=conn)
     channel = classify_channel(utms.get("utm_source"), utms.get("utm_medium"), ref_host, hostname, payload.get("u") or "")
     screen = clean_text(payload.get("sc"), 20)
     if not screen and payload.get("sw"):
@@ -310,6 +289,7 @@ def build_pageview(site, payload, ip, ua, headers, secret, geo):
         "country": geo_info["country"],
         "region": geo_info["region"],
         "city": geo_info["city"],
+        "isp": geo_info.get("isp", ""),
         "device": ua_info["device"],
         "browser": ua_info["browser"],
         "os": ua_info["os"],
@@ -328,7 +308,7 @@ def build_pageview(site, payload, ip, ua, headers, secret, geo):
     }
 
 
-def build_event(site, payload, ip, ua, headers, secret, geo):
+def build_event(site, payload, ip, ua, headers, secret, geo, conn=None):
     name = clean_text(payload.get("n") or payload.get("e"), 64)
     if not name:
         raise ValueError("missing event name")
@@ -346,7 +326,7 @@ def build_event(site, payload, ip, ua, headers, secret, geo):
     vid = visitor_id(secret, site["id"], ip, ua, client_vid=payload.get("vid"))
     sid = session_id_from(vid, payload)
     tracked = parse_tracking_url(payload.get("u") or "")
-    geo_info = geo.resolve(ip, headers)
+    geo_info = geo.resolve(ip, headers, conn=conn)
     ua_info = parse_ua(ua)
     return {
         "site_id": site["id"],
