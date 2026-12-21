@@ -62,6 +62,18 @@
 
       <div v-if="error" class="card" style="padding: 14px 16px; color: var(--up); margin-bottom: 14px">{{ error }}</div>
 
+      <div v-if="showGeoHint" class="card geo-hint">
+        <Icon name="alert" :size="17" />
+        <div class="geo-hint-text">
+          <b>有 {{ fmtNum(stats.geo_coverage.unknown) }} 条访问还没有归属地</b>
+          <span class="text-sm muted">
+            识别率 {{ stats.geo_coverage.rate }}%。可能是旧数据（升级前未记录归属地）或 IP 离线库尚未下载完成；
+            补全会用离线库识别，查不到的再交给在线接口在后台处理。
+          </span>
+        </div>
+        <MButton size="small" type="primary" :loading="backfilling" label="立即补全" @click="runBackfill" />
+      </div>
+
       <!-- today strip -->
       <div v-if="stats" class="today-strip">
         <div v-for="item in todayCards" :key="item.label" class="today-item">
@@ -114,7 +126,7 @@
               <div v-for="(r, i) in stats.realtime.recent.slice(0, 7)" :key="i" class="live-item">
                 <span class="live-dot" style="width: 6px; height: 6px"></span>
                 <span class="live-path" :title="r.path">{{ r.path }}</span>
-                <span class="live-meta">{{ siteName(r.site_id) }} · {{ r.country || '未知' }} · {{ relativeTime(r.ts) }}</span>
+                <span class="live-meta">{{ siteName(r.site_id) }} · {{ geoLabel(r) }} · {{ relativeTime(r.ts) }}</span>
               </div>
             </div>
             <div v-else class="empty-block" style="padding: 18px 0">
@@ -185,8 +197,41 @@
           </DataCard>
         </div>
         <div class="col-3">
-          <DataCard title="国家 / 地区" subtitle="来自 CDN 头或 GeoIP">
+          <DataCard title="国家 / 地区" :subtitle="coverageText">
             <BarList :items="countryItems" clickable empty-text="暂无地区数据" @select="(it) => applyFilter('country', it.key)" />
+          </DataCard>
+        </div>
+      </div>
+
+      <!-- province / city / isp -->
+      <div v-if="stats" class="grid grid-12 section">
+        <div class="col-4">
+          <DataCard title="省份 / 州" subtitle="按访问量排序，点击可筛选">
+            <BarList :items="regionItems" clickable empty-text="暂无省份数据" @select="(it) => applyFilter('region', it.key)" />
+          </DataCard>
+        </div>
+        <div class="col-4">
+          <DataCard title="城市" subtitle="IP 归属地城市">
+            <BarList :items="cityItems" clickable empty-text="暂无城市数据" @select="(it) => applyFilter('city', it.key)" />
+          </DataCard>
+        </div>
+        <div class="col-4">
+          <DataCard title="运营商 / 网络" subtitle="电信、联通、移动、云厂商等">
+            <BarList :items="ispItems" clickable empty-text="暂无运营商数据" @select="(it) => applyFilter('isp', it.key)" />
+          </DataCard>
+        </div>
+      </div>
+
+      <!-- entry / exit pages -->
+      <div v-if="stats" class="grid grid-12 section">
+        <div class="col-6">
+          <DataCard title="入口页" subtitle="会话的第一个页面（着陆页）">
+            <BarList :items="entryItems" clickable empty-text="暂无会话数据" @select="(it) => applyFilter('path', it.key)" />
+          </DataCard>
+        </div>
+        <div class="col-6">
+          <DataCard title="退出页" subtitle="会话的最后一个页面">
+            <BarList :items="exitItems" clickable empty-text="暂无会话数据" @select="(it) => applyFilter('path', it.key)" />
           </DataCard>
         </div>
       </div>
@@ -223,6 +268,25 @@
         </div>
       </div>
 
+      <!-- visitor types + language + screen -->
+      <div v-if="stats" class="grid grid-12 section">
+        <div class="col-4">
+          <DataCard title="新老访客" subtitle="所选时间范围内首次出现 vs 回访">
+            <BarList :items="visitorTypeItems" empty-text="暂无访客数据" />
+          </DataCard>
+        </div>
+        <div class="col-4">
+          <DataCard title="浏览器语言">
+            <BarList :items="langItems" clickable empty-text="暂无语言数据" @select="(it) => applyFilter('lang', it.key)" />
+          </DataCard>
+        </div>
+        <div class="col-4">
+          <DataCard title="屏幕分辨率">
+            <BarList :items="screenItems" empty-text="暂无屏幕数据" />
+          </DataCard>
+        </div>
+      </div>
+
       <!-- top ips + utm -->
       <div v-if="stats" class="grid grid-12 section">
         <div class="col-6">
@@ -240,7 +304,10 @@
                 <tbody>
                   <tr v-for="ip in stats.top_ips" :key="ip.ip">
                     <td class="mono cell-main" data-label="IP 地址">{{ showFullIp ? ip.ip : ip.ip_masked }}</td>
-                    <td data-label="归属地">{{ countryName(ip.country) }}<span v-if="ip.city" class="muted"> · {{ ip.city }}</span></td>
+                    <td data-label="归属地">
+                      <span>{{ geoLabel(ip) }}</span>
+                      <span v-if="ip.isp" class="muted text-sm"> · {{ ip.isp }}</span>
+                    </td>
                     <td class="num" data-label="浏览量">{{ fmtNum(ip.pv) }}</td>
                     <td class="num" data-label="访客">{{ fmtNum(ip.uv) }}</td>
                     <td class="num text-sm muted" data-label="最近访问">{{ relativeTime(ip.last_ts) }}</td>
@@ -303,6 +370,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MSelect } from 'morya-ui/select'
 import { MButton } from 'morya-ui/button'
+import { message } from 'morya-ui/message'
 import Icon from '../components/Icon.vue'
 import DataCard from '../components/DataCard.vue'
 import KpiCard from '../components/KpiCard.vue'
@@ -316,7 +384,7 @@ import { api } from '../api'
 import { loadSites, state } from '../store'
 import {
   browserTimezone, channelLabel, countryName, dateInputValue, deltaClass, deltaText, deviceLabel,
-  flagEmoji, fmtDuration, fmtNum, fmtPct, rangeParams, relativeTime, SOURCE_TYPE_LABELS,
+  flagEmoji, fmtDuration, fmtNum, fmtPct, geoLabel, langLabel, rangeParams, relativeTime, SOURCE_TYPE_LABELS,
 } from '../utils'
 
 const route = useRoute()
@@ -335,7 +403,10 @@ const presetOptions = [
   { label: '最近 90 天', value: '90' },
   { label: '自定义', value: 'custom' },
 ]
-const FILTER_LABELS = { path: '页面', country: '国家/地区', device: '设备', browser: '浏览器', channel: '渠道', source_type: '来源类型', ref_host: '来源网站' }
+const FILTER_LABELS = {
+  path: '页面', country: '国家/地区', region: '省份', city: '城市', isp: '运营商', lang: '语言',
+  device: '设备', browser: '浏览器', channel: '渠道', source_type: '来源类型', ref_host: '来源网站',
+}
 
 const preset = ref('7')
 const customFrom = ref('')
@@ -348,7 +419,11 @@ const error = ref('')
 const showFullIp = ref(false)
 const siteModalOpen = ref(false)
 const snippetOpen = ref(false)
-const filters = reactive({ path: '', country: '', device: '', browser: '', channel: '', source_type: '', ref_host: '' })
+const filters = reactive({
+  path: '', country: '', region: '', city: '', isp: '', lang: '',
+  device: '', browser: '', channel: '', source_type: '', ref_host: '',
+})
+const backfilling = ref(false)
 let timer = null
 
 function initCustomDates() {
@@ -395,6 +470,7 @@ const activeFilters = computed(() => {
     if (key === 'device') display = deviceLabel(val)
     if (key === 'channel') display = channelLabel(val)
     if (key === 'source_type') display = SOURCE_TYPE_LABELS[val] || val
+    if (key === 'lang') display = langLabel(val)
     out.push({ key, display })
   })
   return out
@@ -429,6 +505,57 @@ const referrerItems = computed(() => toShareItems(stats.value?.referrers || [], 
 const countryItems = computed(() =>
   toShareItems(stats.value?.countries || [], 'country', 'pv', (code) => `${flagEmoji(code)} ${countryName(code)}`.trim()).map((it) => ({ ...it, flag: '' })).slice(0, 12),
 )
+const regionItems = computed(() =>
+  toShareItems(stats.value?.regions || [], 'region', 'pv', (v) => v).map((it, i) => {
+    const row = stats.value.regions[i]
+    return { ...it, label: row.country && row.country !== 'CN' ? `${it.label}（${countryName(row.country)}）` : it.label }
+  }).slice(0, 10),
+)
+const cityItems = computed(() =>
+  toShareItems(stats.value?.cities || [], 'city', 'pv', (v) => v).map((it, i) => {
+    const row = stats.value.cities[i]
+    const parent = row.region && row.region !== row.city ? row.region : (row.country ? countryName(row.country) : '')
+    return { ...it, label: parent ? `${it.label} · ${parent}` : it.label }
+  }).slice(0, 10),
+)
+const ispItems = computed(() => toShareItems(stats.value?.isps || [], 'isp', 'pv').slice(0, 10))
+const entryItems = computed(() => toShareItems(stats.value?.entry_pages || [], 'path', 'sessions').slice(0, 10))
+const exitItems = computed(() => toShareItems(stats.value?.exit_pages || [], 'path', 'sessions').slice(0, 10))
+const langItems = computed(() => toShareItems(stats.value?.languages || [], 'lang', 'pv', langLabel).slice(0, 8))
+const screenItems = computed(() => toShareItems(stats.value?.screens || [], 'screen', 'pv').slice(0, 8))
+const visitorTypeItems = computed(() => {
+  const vt = stats.value?.visitor_types
+  if (!vt || !(vt.new + vt.returning)) return []
+  return toShareItems([
+    { k: '新访客', v: vt.new },
+    { k: '回访访客', v: vt.returning },
+  ], 'k', 'v')
+})
+const coverageText = computed(() => {
+  const c = stats.value?.geo_coverage
+  if (!c || !c.total) return 'IP 离线库识别，查不到时在线补全'
+  return `IP 归属地识别率 ${c.rate}%（${fmtNum(c.located)} / ${fmtNum(c.total)}）`
+})
+const showGeoHint = computed(() => {
+  const c = stats.value?.geo_coverage
+  return !!(c && c.total && c.unknown > c.no_ip && c.rate !== null && c.rate < 90)
+})
+
+async function runBackfill() {
+  backfilling.value = true
+  try {
+    const d = await api.post('/api/geo/backfill', {})
+    if (d.fixed_rows) message.success(`已补全 ${fmtNum(d.fixed_rows)} 条访问的归属地`)
+    else if (d.queued_online) message.info(`离线库未识别的 ${fmtNum(d.queued_online)} 个 IP 已交给在线接口，稍后刷新查看`)
+    else message.info('没有可补全的记录（可能是离线库仍在下载，请稍后再试）')
+    await load(true)
+  } catch (e) {
+    message.error(e.message || '补全失败')
+  } finally {
+    backfilling.value = false
+  }
+}
+
 const deviceItems = computed(() => toShareItems(stats.value?.devices || [], 'device', 'pv', deviceLabel))
 const browserItems = computed(() => toShareItems(stats.value?.browsers || [], 'browser', 'pv').slice(0, 8))
 const osItems = computed(() => toShareItems(stats.value?.os || [], 'os', 'pv').slice(0, 8))

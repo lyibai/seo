@@ -129,7 +129,7 @@ def _totals(conn, site_id, start, end, filters):
                    COUNT(DISTINCT visitor_id) AS uv,
                    COUNT(DISTINCT session_id) AS sessions,
                    COUNT(DISTINCT CASE WHEN ip != '' THEN ip END) AS unique_ips,
-                   COALESCE(SUM(is_new), 0) AS new_visitors
+                   COUNT(DISTINCT CASE WHEN is_new = 1 THEN visitor_id END) AS new_visitors
             FROM pageviews WHERE {where}""",
         args,
     ).fetchone()
@@ -356,12 +356,20 @@ def _hourly(conn, site_id, start, end, filters, tz_name):
 def _top_ips(conn, site_id, start, end, filters, limit=15):
     where, args = _where(site_id, start, end, filters)
     rows = conn.execute(
-        f"""SELECT ip, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, MAX(ts) AS last_ts,
-                   MAX(country) AS country, MAX(region) AS region, MAX(city) AS city, MAX(isp) AS isp
+        f"""SELECT ip, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, MAX(ts) AS last_ts
             FROM pageviews WHERE {where} AND ip != ''
             GROUP BY ip ORDER BY pv DESC LIMIT ?""",
         args + [limit],
     ).fetchall()
+    # location from the most recent located row of each IP (never mix columns of different rows)
+    geo = {}
+    for r in rows:
+        g = conn.execute(
+            """SELECT country, region, city, isp FROM pageviews
+               WHERE ip = ? AND country != '' ORDER BY ts DESC LIMIT 1""", (r["ip"],)
+        ).fetchone()
+        geo[r["ip"]] = dict(g) if g else {"country": "", "region": "", "city": "", "isp": ""}
+    rows = [{**dict(r), **geo[r["ip"]]} for r in rows]
     return [{
         "ip": r["ip"],
         "ip_masked": mask_ip(r["ip"]),

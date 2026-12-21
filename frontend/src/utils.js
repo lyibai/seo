@@ -81,9 +81,45 @@ const COUNTRY_NAMES = {
   PT: '葡萄牙', NO: '挪威', DK: '丹麦', FI: '芬兰', RO: '罗马尼亚', GR: '希腊', HU: '匈牙利',
 }
 
+let regionNames = null
+try {
+  regionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' })
+} catch (e) {
+  regionNames = null
+}
+
 export function countryName(code) {
   if (!code) return '未知'
-  return COUNTRY_NAMES[code] || code
+  if (COUNTRY_NAMES[code]) return COUNTRY_NAMES[code]
+  try {
+    const n = regionNames && regionNames.of(code)
+    if (n && n !== code) return n
+  } catch (e) {
+    // not an ISO code
+  }
+  return code
+}
+
+/** "🇨🇳 中国 · 广东省 · 深圳市" — skips empty / repeated parts; '未知' when nothing is known. */
+export function geoLabel(r, { flag = true, withCountry = true } = {}) {
+  if (!r) return '未知'
+  const parts = []
+  if (withCountry && r.country) parts.push(`${flag ? flagEmoji(r.country) + ' ' : ''}${countryName(r.country)}`.trim())
+  if (r.region) parts.push(r.region)
+  if (r.city && r.city !== r.region) parts.push(r.city)
+  return parts.length ? parts.join(' · ') : '未知'
+}
+
+export const LANG_NAMES = {
+  'zh-cn': '简体中文', 'zh-tw': '繁体中文（台湾）', 'zh-hk': '繁体中文（香港）', zh: '中文', en: '英语',
+  'en-us': '英语（美国）', 'en-gb': '英语（英国）', 'en-au': '英语（澳大利亚）', ja: '日语', ko: '韩语',
+  de: '德语', fr: '法语', es: '西班牙语', ru: '俄语', pt: '葡萄牙语', it: '意大利语',
+}
+
+export function langLabel(code) {
+  if (!code) return '未知'
+  const k = String(code).toLowerCase()
+  return LANG_NAMES[k] || LANG_NAMES[k.split('-')[0]] || code
 }
 
 export function flagEmoji(code) {
@@ -172,7 +208,7 @@ export function renderMarkdown(src) {
   let text = esc(src || '').replace(/\r\n/g, '\n')
   const codeBlocks = []
   text = text.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, body) => {
-    codeBlocks.push('<pre><code>' + body.replace(/\n$/, '') + '</code></pre>')
+    codeBlocks.push('<div class="code-wrap"><button type="button" class="code-copy" data-copy-code>复制</button><pre><code>' + body.replace(/\n$/, '') + '</code></pre></div>')
     return `\u0000CODE${codeBlocks.length - 1}\u0000`
   })
   const lines = text.split('\n')
@@ -234,6 +270,7 @@ export function renderMarkdown(src) {
       let html = '<table><thead><tr>' + head.map((c) => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>'
       html += rows.map((r) => '<tr>' + r.map((c) => `<td>${inline(c)}</td>`).join('') + '</tr>').join('')
       html += '</tbody></table>'
+      html = '<div class="md-table">' + html + '</div>'
       out.push(html)
       continue
     }

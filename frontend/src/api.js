@@ -1,4 +1,4 @@
-async function request(method, path, { body, params, raw } = {}) {
+async function request(method, path, { body, params, raw, signal } = {}) {
   let url = path
   if (params) {
     const qs = new URLSearchParams()
@@ -13,6 +13,7 @@ async function request(method, path, { body, params, raw } = {}) {
     credentials: 'same-origin',
     headers: {},
   }
+  if (signal) opts.signal = signal
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json'
     opts.body = JSON.stringify(body)
@@ -21,6 +22,11 @@ async function request(method, path, { body, params, raw } = {}) {
   try {
     resp = await fetch(url, opts)
   } catch (e) {
+    if (e && e.name === 'AbortError') {
+      const err = new Error('已停止')
+      err.aborted = true
+      throw err
+    }
     throw new Error('网络连接失败，请稍后重试')
   }
   if (resp.status === 204) return null
@@ -49,7 +55,7 @@ async function request(method, path, { body, params, raw } = {}) {
 
 export const api = {
   get: (path, params) => request('GET', path, { params }),
-  post: (path, body) => request('POST', path, { body: body || {} }),
+  post: (path, body, opts = {}) => request('POST', path, { body: body || {}, signal: opts.signal }),
   patch: (path, body) => request('PATCH', path, { body: body || {} }),
   put: (path, body) => request('PUT', path, { body: body || {} }),
   del: (path) => request('DELETE', path),

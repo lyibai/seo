@@ -23,10 +23,13 @@ UAS = [
     ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0", "desktop", "Firefox", "Windows"),
     ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0 Safari/537.36", "desktop", "Chrome", "Linux"),
 ]
-COUNTRIES = [("CN", "中国", "Shanghai", "上海"), ("CN", "中国", "Beijing", "北京"), ("CN", "中国", "Guangdong", "深圳"),
-             ("US", "美国", "California", "San Jose"), ("SG", "新加坡", "", "Singapore"), ("JP", "日本", "Tokyo", "Tokyo"),
-             ("KR", "韩国", "Seoul", "Seoul"), ("AU", "澳大利亚", "NSW", "Sydney"), ("DE", "德国", "Bavaria", "Munich"),
-             ("GB", "英国", "England", "London")]
+# (country ISO, province/state, city, ISP) — shaped like ip2region output
+COUNTRIES = [("CN", "上海市", "上海市", "电信"), ("CN", "北京市", "北京市", "联通"), ("CN", "广东省", "深圳市", "移动"),
+             ("US", "California", "San Jose", "Comcast"), ("SG", "", "", "Singtel"), ("JP", "东京都", "东京", "NTT"),
+             ("KR", "首尔", "首尔", "KT"), ("AU", "New South Wales", "Sydney", "Telstra"), ("CN", "浙江省", "杭州市", "阿里云"),
+             ("GB", "England", "London", "BT")]
+SCREENS = ["1920x1080", "1440x900", "2560x1440", "390x844", "414x896", "1366x768"]
+LANGS = ["zh-CN", "zh-CN", "zh-CN", "en-US", "zh-TW", "ja"]
 CHANNELS = [
     ("Direct", "direct", "", "", ""),
     ("Organic Search", "search", "google", "", ""),
@@ -87,7 +90,9 @@ def main():
                 visitor = rng.choice(visitors[: int(len(visitors) * (0.45 if day > 7 else 0.8))])
                 sid = f"sess{rng.randrange(10 ** 12):012d}"
                 ua, device, browser, os_name = rng.choices(UAS, weights=[28, 22, 12, 24, 8, 4, 2])[0]
-                country, region, city, cname = rng.choices(COUNTRIES, weights=[38, 14, 14, 8, 6, 5, 4, 4, 4, 3])[0]
+                country, region, city, isp = rng.choices(COUNTRIES, weights=[30, 14, 14, 8, 6, 5, 4, 4, 12, 3])[0]
+                screen = rng.choice(SCREENS[3:] if device == "mobile" else SCREENS[:3] + SCREENS[5:])
+                lang = rng.choice(LANGS)
                 chan = rng.choices(CHANNELS, weights=[38, 24, 6, 6, 8, 10, 8])[0]
                 channel, source_type, utm_source, utm_medium, utm_campaign = chan
                 if channel == "Referral":
@@ -113,12 +118,12 @@ def main():
                     dur = rng.choice([0, 0, 2500, 8000, 18000, 45000, 90000]) if k == 0 else rng.choice([3000, 12000, 40000])
                     conn.execute(
                         """INSERT INTO pageviews(id,site_id,ts,visitor_id,session_id,path,title,hostname,referrer,ref_host,channel,
-                               country,region,city,device,browser,os,screen,lang,utm_source,utm_medium,utm_campaign,duration_ms,engaged,
+                               country,region,city,isp,device,browser,os,screen,lang,utm_source,utm_medium,utm_campaign,duration_ms,engaged,
                                ip,ua,source_type,is_bot,is_new)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
                         (pid, site["id"], min(pts, now - 1), visitor, sid, p, p.strip("/").replace("-", " ").title() or "首页",
-                         site["domain"], ref, ref_host, channel, country, region, city, device, browser, os_name,
-                         "1920x1080", "zh-CN", utm_source, utm_medium, utm_campaign, dur, 1 if dur >= 3000 else 0,
+                         site["domain"], ref, ref_host, channel, country, region, city, isp, device, browser, os_name,
+                         screen, lang, utm_source, utm_medium, utm_campaign, dur, 1 if dur >= 3000 else 0,
                          f"203.0.113.{rng.randrange(1, 250)}", ua, source_type, 1),
                     )
                 if rng.random() < 0.08:

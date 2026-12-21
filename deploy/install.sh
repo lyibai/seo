@@ -108,6 +108,10 @@ SEO_ADMIN_PASSWORD=$ADMIN_PASSWORD
 SEO_PUBLIC_URL=https://$DOMAIN
 SEO_RETENTION_DAYS=365
 SEO_MAX_ROWS_PER_SITE=300000
+# IP geolocation: ip2region offline data lives here (auto-downloaded, refreshed every 14 days);
+# SEO_GEO_API is only used for IPs the offline data does not know. Set it empty to disable.
+SEO_GEO_DIR=$DATA_DIR/geo
+SEO_GEO_API=https://ip.lyb-world.com/api/geo?ip={ip}
 PYTHONUNBUFFERED=1
 EOF
     chmod 600 "$ENV_FILE"
@@ -152,6 +156,10 @@ EOF
   systemctl enable seo-analytics >/dev/null
   # quick syntax sanity check before (re)start
   python3 -m py_compile "$APP_DIR/backend/app.py"
+  # pre-fetch the IP geolocation data (non-fatal: the service retries in the background)
+  install -d -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR/geo"
+  sudo -u "$SERVICE_USER" env SEO_GEO_DIR="$DATA_DIR/geo" SEO_GEO_API= python3 "$APP_DIR/backend/app.py" \
+    --db "$DATA_DIR/analytics.db" backfill-geo --download --offline-only --wait 0 || log "ip2region download failed; will retry in background"
 fi
 
 # ---- nginx site

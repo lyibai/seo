@@ -92,7 +92,19 @@ echo "30 3 * * * root /bin/bash /opt/seo-analytics/deploy/backup.sh >> /var/log/
 | `SEO_PUBLIC_URL` | `https://seo.lyb-world.com` | 文档与示例中展示的地址 |
 | `SEO_RETENTION_DAYS` | `365` | 数据默认保留天数（上限 1095） |
 | `SEO_MAX_ROWS_PER_SITE` | `300000` | 单站点页面浏览行数上限 |
+| `SEO_GEO_DIR` | 数据库同目录下 `geo/` | ip2region 离线库存放目录（首次自动下载，每 14 天刷新） |
+| `SEO_GEO_API` | `https://ip.lyb-world.com/api/geo?ip={ip}` | 离线库查不到时的在线兜底接口（后台队列、带缓存与退避）；设为空关闭 |
+| `SEO_GEO_AUTO_DOWNLOAD` | `1` | 设为 `0` 时不自动下载离线库（离线环境可手动放置 `ip2region_v4.xdb` / `ip2region_v6.xdb`） |
+| `IP2REGION_V4_DB` / `IP2REGION_V6_DB` | 空 | 指定已有 xdb 文件路径（可选） |
 | `GEOIP_DB` | 空 | 可选 `GeoLite2-City.mmdb` 绝对路径 |
+
+IP 归属地：`install.sh` / `update.sh` 会在重启前预下载离线库并补全历史数据（失败不影响部署，服务启动后会在后台重试）。也可手动执行：
+
+```bash
+sudo -u seoanalytics python3 /opt/seo-analytics/backend/app.py --db /var/lib/seo-analytics/analytics.db backfill-geo --download
+```
+
+控制台「设置 → IP 归属地」可查看覆盖率、手动补全、更新离线库与查询单个 IP。
 
 修改后执行 `sudo systemctl restart seo-analytics`。
 

@@ -236,8 +236,14 @@ class GeoService:
     """Thread-safe resolver shared by ingest, backfill and the API."""
 
     def __init__(self, data_dir=None, api_url=None, db_path=None, auto_download=None):
-        self.data_dir = Path(data_dir or os.environ.get("SEO_GEO_DIR") or os.path.join(
-            os.environ.get("SEO_DATA_DIR") or os.path.join(os.getcwd(), "data"), "geo"))
+        self._explicit_dir = bool(data_dir or os.environ.get("SEO_GEO_DIR"))
+        if data_dir or os.environ.get("SEO_GEO_DIR"):
+            base = data_dir or os.environ.get("SEO_GEO_DIR")
+        elif db_path:
+            base = os.path.join(os.path.dirname(os.path.abspath(db_path)), "geo")  # next to analytics.db
+        else:
+            base = os.path.join(os.environ.get("SEO_DATA_DIR") or os.path.join(os.getcwd(), "data"), "geo")
+        self.data_dir = Path(base)
         env_api = os.environ.get("SEO_GEO_API")
         if api_url is None:
             api_url = DEFAULT_API if env_api is None else env_api
@@ -466,6 +472,13 @@ class GeoService:
             finally:
                 self._queued.discard(ip)
                 time.sleep(0.2)  # be gentle with the upstream API
+
+    def bind_db(self, db_path):
+        """Attach the analytics DB; keep geo files next to it unless a directory was configured."""
+        self.db_path = db_path
+        if not self._explicit_dir and db_path:
+            self.data_dir = Path(os.path.join(os.path.dirname(os.path.abspath(db_path)), "geo"))
+            self._readers = {}
 
     def status(self):
         out = {"api_url": self.api_url, "auto_download": self.auto_download,

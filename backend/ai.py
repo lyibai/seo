@@ -926,6 +926,44 @@ def test_connection(cfg):
     return {"ok": True, "model": cfg.get("model"), "reply": reply[:200]}
 
 
+def list_models(cfg):
+    """GET {base_url}/models (OpenAI and Anthropic both expose it); returns sorted ids."""
+    protocol = (PROVIDERS.get(cfg.get("provider")) or PROVIDERS["custom"])["protocol"]
+    base = (cfg.get("base_url") or "").rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    url = base + "/models"
+    conn, target = _open_conn(url, 20)
+    try:
+        conn.request("GET", target, headers=_headers(cfg, protocol))
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        status = resp.status
+    except Exception as e:
+        raise RuntimeError(f"无法连接模型接口：{type(e).__name__}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if status >= 400:
+        raise RuntimeError(f"获取模型列表失败（HTTP {status}）：{_extract_error(raw) or '接口不支持列出模型，请手动输入'}")
+    try:
+        data = json.loads(raw)
+    except Exception:
+        raise RuntimeError("模型列表不是有效 JSON，请手动输入模型名称")
+    items = data.get("data") if isinstance(data, dict) else data
+    if isinstance(data, dict) and isinstance(data.get("models"), list):
+        items = data["models"]
+    ids = []
+    for it in items or []:
+        mid = it.get("id") or it.get("name") or it.get("model") if isinstance(it, dict) else it
+        if isinstance(mid, str) and mid and mid not in ids:
+            ids.append(mid[:120])
+    return sorted(ids)[:300]
+
+
 # --------------------------------------------------------------------------- upload extraction
 
 TEXT_EXTS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".xml", ".yaml", ".yml",

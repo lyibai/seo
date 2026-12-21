@@ -17,13 +17,14 @@
 | 隐私优先 | 不使用第三方 Cookie；访客标识存本地 `localStorage`，匿名化处理；IP 可脱敏展示 |
 | 完整指标 | 浏览量 PV、访客 UV、独立 IP、新访客、会话、跳出率、平均停留、PV/会话、今日/昨日快照、24 小时分布 |
 | 流量归因 | 渠道分类（直接 / 搜索 / 社交 / 外部 / 付费 / 邮件）、UTM 解析、来源类型（直接 / 搜索 / 社交 / 外部） |
-| 设备与地域 | 设备、浏览器、操作系统、国家/地区/城市（Cloudflare / Vercel 头或 MaxMind mmdb） |
+| 设备与地域 | 设备、浏览器、操作系统、语言、屏幕；IP 归属地（国家 / 省份 / 城市 / 运营商）：CDN 头 → 本地缓存 → ip2region 离线库（自动下载、每 14 天更新）→ 在线接口兜底，历史无归属地数据后台自动补全 |
+| 访客分析 | 新访客 vs 回访、入口页 / 退出页、单访客访问路径（时间线）、归属地覆盖率提示 |
 | 访问明细 | 逐条记录、搜索、分页、机器人过滤、单站点 CSV 导出 |
 | 机器人识别 | 常见爬虫 UA 自动标记 `is_bot`，默认排除在统计之外，可在明细中单独查看 |
 | 数据治理 | 按站点保留天数（1–1095 天）、单站点行数上限、后台定时清理、危险操作需输入 `DELETE` 确认 |
 | 接入友好 | 控制台生成嵌入代码；支持 HTML 嵌入、Nginx `sub_filter` 自动注入、SPA 单页、CDN/反代；提供批量接入脚本 |
 | 服务端日志接入 | 无 JS 的 API 服务（如 ip-service）可用 Nginx JSON 访问日志 + `scripts/log_shipper.py` 批量上报，覆盖全部接口请求 |
-| AI 助手 | 内置数据分析助手：可配 DeepSeek / 小米 MiMo / 通义千问 / Kimi / Claude / OpenAI 等 OpenAI 或 Anthropic 兼容接口；支持「对话 / Agent」双模式、自动调用统计工具、文件上传分析（txt/csv/json/xlsx/docx/pdf 等），Agent 模式下可提议创建站点、修改设置、清空数据等操作，统一生成待确认操作卡并经动态码或通行密钥确认后执行 |
+| AI 助手 | 对话列表（本地保存）、停止生成、重试、复制、语音输入、Agent 开关；内置数据分析助手：可配 DeepSeek / 小米 MiMo / 通义千问 / Kimi / Claude / OpenAI 等 OpenAI 或 Anthropic 兼容接口；支持「对话 / Agent」双模式、自动调用统计工具、文件上传分析（txt/csv/json/xlsx/docx/pdf 等），Agent 模式下可提议创建站点、修改设置、清空数据等操作，统一生成待确认操作卡并经动态码或通行密钥确认后执行 |
 | 账号安全 | PBKDF2-SHA256 密码哈希、密码强度策略、TOTP 两步验证（二维码扫码绑定）与恢复码、通行密钥 Passkey（无密码登录 / 替代动态码）、连续失败锁定、HttpOnly 会话 Cookie、写操作 Origin 校验、CSP |
 | 运维简单 | systemd + Nginx + certbot 一键安装；SQLite 在线备份；`update.sh` 一键更新；也提供 Docker |
 

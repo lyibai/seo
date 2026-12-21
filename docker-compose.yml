@@ -13,5 +13,7 @@ services:
       SEO_PUBLIC_URL: ${SEO_PUBLIC_URL:-https://seo.lyb-world.com}
       SEO_RETENTION_DAYS: ${SEO_RETENTION_DAYS:-365}
       SEO_MAX_ROWS_PER_SITE: ${SEO_MAX_ROWS_PER_SITE:-300000}
+      SEO_GEO_DIR: /data/geo
+      SEO_GEO_API: ${SEO_GEO_API-https://ip.lyb-world.com/api/geo?ip={ip}}
     volumes:
       - ./data:/data

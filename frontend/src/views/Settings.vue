@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">设置</div>
-        <div class="page-sub">账号安全、外观主题、AI 助手与系统信息</div>
+        <div class="page-sub">账号安全、外观主题、IP 归属地、AI 助手与系统信息</div>
       </div>
     </div>
 
@@ -156,12 +156,75 @@
       </div>
 
       <div class="col-12">
-        <DataCard title="AI 助手" subtitle="配置大模型服务商后，可在「AI 助手」页用自然语言查询各站点数据（只读，不会修改数据）">
+        <DataCard title="IP 归属地" subtitle="离线库 ip2region（IPv4 / IPv6，省市与运营商）优先，查不到时在后台调用在线接口补全">
+          <div v-if="geo" class="form-grid">
+            <div class="geo-status">
+              <div class="geo-stat">
+                <span class="muted text-sm">IPv4 离线库</span>
+                <b :class="geo.ip2region_v4.exists ? 'ok' : 'bad'">{{ geo.ip2region_v4.exists ? `已就绪 · ${fmtMb(geo.ip2region_v4.size)}` : (geo.downloading ? '下载中…' : '未下载') }}</b>
+                <span v-if="geo.ip2region_v4.updated_at" class="muted text-sm">更新于 {{ fmtDateTime(geo.ip2region_v4.updated_at) }}</span>
+              </div>
+              <div class="geo-stat">
+                <span class="muted text-sm">IPv6 离线库</span>
+                <b :class="geo.ip2region_v6.exists ? 'ok' : 'bad'">{{ geo.ip2region_v6.exists ? `已就绪 · ${fmtMb(geo.ip2region_v6.size)}` : (geo.downloading ? '下载中…' : '未下载') }}</b>
+              </div>
+              <div class="geo-stat">
+                <span class="muted text-sm">在线接口</span>
+                <b :class="geo.api_url ? 'ok' : ''">{{ geo.api_url ? '已启用' : '未启用' }}</b>
+                <span class="muted text-sm">成功 {{ geo.online_ok }} · 失败 {{ geo.online_fail }} · 排队 {{ geo.queue }}</span>
+              </div>
+              <div class="geo-stat">
+                <span class="muted text-sm">缺少归属地的访问</span>
+                <b :class="geo.rows.missing ? 'bad' : 'ok'">{{ geo.rows.missing }} / {{ geo.rows.total }}</b>
+                <span v-if="geo.rows.no_ip" class="muted text-sm">另有 {{ geo.rows.no_ip }} 条没有 IP（无法识别）</span>
+              </div>
+            </div>
+            <div class="flex gap-8 wrap">
+              <MButton type="primary" :loading="geoBusy === 'backfill'" label="补全历史归属地" @click="geoBackfill" />
+              <MButton :loading="geoBusy === 'update'" label="更新离线库" @click="geoUpdate" />
+              <MButton :loading="geoBusy === 'status'" label="刷新状态" @click="loadGeo" />
+            </div>
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label">查询单个 IP</label>
+                <div class="flex gap-8">
+                  <input v-model="geoIp" class="field-input" placeholder="例如 120.229.1.1 或 2400:3200::1" @keyup.enter="geoLookup" />
+                  <MButton :loading="geoBusy === 'lookup'" label="查询" @click="geoLookup" />
+                </div>
+              </div>
+              <div class="field">
+                <label class="field-label">查询结果</label>
+                <div class="text-sm geo-result">
+                  <template v-if="geoResult">
+                    <template v-if="geoResult.found">
+                      {{ geoLabel(geoResult.location) }}<span v-if="geoResult.location.isp"> · {{ geoResult.location.isp }}</span>
+                      <span class="muted">（{{ geoResult.source === 'online' ? '在线接口' : '离线库' }}）</span>
+                    </template>
+                    <span v-else class="muted">离线库与在线接口都没有该 IP 的记录</span>
+                  </template>
+                  <span v-else class="muted">—</span>
+                </div>
+              </div>
+            </div>
+            <div class="text-sm muted">
+              数据来源：ip2region（Apache-2.0，自动每 14 天更新）。在线接口地址由环境变量 SEO_GEO_API 配置，留空即关闭；只在离线库查不到时才会把该 IP 发给在线接口。
+            </div>
+          </div>
+          <div v-else class="loading-block">正在加载…</div>
+        </DataCard>
+      </div>
+
+      <div class="col-12">
+        <DataCard title="AI 助手" subtitle="配置大模型服务商后，可在「AI 助手」页用自然语言查询各站点数据；Agent 模式下的修改必须经你确认并验证身份后才会执行">
           <div class="form-grid">
             <div class="flex gap-12 wrap">
               <div class="flex gap-8">
                 <MSwitch v-model="ai.enabled" />
                 <span class="text-sm">启用 AI 助手</span>
+              </div>
+              <div class="flex gap-8">
+                <MSwitch v-model="ai.agent_enabled" :disabled="!ai.enabled" />
+                <span class="text-sm">允许 Agent 模式（调用工具、提议修改）</span>
               </div>
               <div v-if="ai.enabled && !ai.has_key" class="tag amber">尚未填写 API Key</div>
             </div>
@@ -171,11 +234,15 @@
                 <MSelect v-model="ai.provider" :options="providerOptions" @update:model-value="onProviderChange" />
               </div>
               <div class="field">
-                <label class="field-label">模型名称</label>
-                <input v-model="ai.model" class="field-input" list="ai-models" placeholder="例如 deepseek-chat" />
+                <label class="field-label">模型名称（可下拉选择、从接口获取或手动输入）</label>
+                <div class="flex gap-8">
+                  <input v-model="ai.model" class="field-input" list="ai-models" placeholder="例如 deepseek-chat" />
+                  <MButton :loading="modelsLoading" label="获取模型" @click="fetchModels" />
+                </div>
                 <datalist id="ai-models">
-                  <option v-for="m in currentPreset.models || []" :key="m" :value="m" />
+                  <option v-for="m in modelChoices" :key="m" :value="m" />
                 </datalist>
+                <div v-if="fetchedModels.length" class="text-sm muted">已从接口获取 {{ fetchedModels.length }} 个模型，点击输入框可选择</div>
               </div>
             </div>
             <div class="form-row">
@@ -245,7 +312,7 @@ import DataCard from '../components/DataCard.vue'
 import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { logoutLocal, state } from '../store'
-import { fmtDateTime } from '../utils'
+import { fmtDateTime, geoLabel } from '../utils'
 import { passkeySupported, registerPasskey } from '../webauthn'
 import qrcode from 'qrcode-generator'
 
@@ -294,7 +361,7 @@ const qrSvg = computed(() => {
 const ai = reactive({
   enabled: false, provider: 'deepseek', base_url: '', model: '', api_key: '',
   has_key: false, api_key_masked: '', temperature: '', max_tokens: '', system_prompt: '',
-  allow_upload: true, max_upload_mb: '5', presets: [],
+  allow_upload: true, agent_enabled: true, max_upload_mb: '5', presets: [],
 })
 const aiError = ref('')
 const aiSaving = ref(false)
@@ -487,6 +554,91 @@ async function copyText(text) {
   }
 }
 
+/* ---------- IP geolocation ---------- */
+const geo = ref(null)
+const geoBusy = ref('')
+const geoIp = ref('')
+const geoResult = ref(null)
+
+function fmtMb(bytes) {
+  return `${(bytes / 1048576).toFixed(1)} MB`
+}
+
+async function loadGeo() {
+  geoBusy.value = geoBusy.value || 'status'
+  try {
+    geo.value = await api.get('/api/geo/status')
+  } catch (e) {
+    message.error(e.message || '加载 IP 归属地状态失败')
+  } finally {
+    if (geoBusy.value === 'status') geoBusy.value = ''
+  }
+}
+
+async function geoBackfill() {
+  geoBusy.value = 'backfill'
+  try {
+    const d = await api.post('/api/geo/backfill', {})
+    message.success(`已补全 ${d.fixed_rows} 条；${d.queued_online} 个 IP 交给在线接口；剩余 ${d.remaining_rows} 条`)
+  } catch (e) {
+    message.error(e.message || '补全失败')
+  } finally {
+    geoBusy.value = ''
+    loadGeo()
+  }
+}
+
+async function geoUpdate() {
+  geoBusy.value = 'update'
+  try {
+    const d = await api.post('/api/geo/update-db', {})
+    message.success(d.message || '已开始更新')
+  } catch (e) {
+    message.error(e.message || '更新失败')
+  } finally {
+    geoBusy.value = ''
+    setTimeout(loadGeo, 1500)
+  }
+}
+
+async function geoLookup() {
+  const ip = geoIp.value.trim()
+  if (!ip) return
+  geoBusy.value = 'lookup'
+  geoResult.value = null
+  try {
+    geoResult.value = await api.get('/api/geo/lookup', { ip })
+  } catch (e) {
+    message.error(e.message || '查询失败')
+  } finally {
+    geoBusy.value = ''
+  }
+}
+
+/* ---------- AI models ---------- */
+const fetchedModels = ref([])
+const modelsLoading = ref(false)
+const modelChoices = computed(() => {
+  const out = [...(currentPreset.value.models || [])]
+  fetchedModels.value.forEach((m) => { if (!out.includes(m)) out.push(m) })
+  return out
+})
+
+async function fetchModels() {
+  aiError.value = ''
+  modelsLoading.value = true
+  try {
+    const d = await api.post('/api/ai/models', aiPayload())
+    fetchedModels.value = d.models || []
+    if (!fetchedModels.value.length) message.info('接口没有返回模型，请手动输入')
+    else message.success(`获取到 ${fetchedModels.value.length} 个模型`)
+  } catch (e) {
+    aiError.value = e.message || '获取模型失败，请手动输入'
+  } finally {
+    modelsLoading.value = false
+  }
+}
+
 async function loadAi() {
   try {
     const d = await api.get('/api/ai/config')
@@ -495,6 +647,7 @@ async function loadAi() {
     ai.temperature = String(d.temperature ?? 0.3)
     ai.max_tokens = d.max_tokens ? String(d.max_tokens) : ''
     ai.allow_upload = d.allow_upload !== false
+    ai.agent_enabled = d.agent_enabled !== false
     ai.max_upload_mb = String(d.max_upload_mb || 5)
   } catch (e) {
     aiError.value = e.message || '加载配置失败'
@@ -504,6 +657,7 @@ async function loadAi() {
 function aiPayload() {
   const payload = {
     enabled: ai.enabled,
+    agent_enabled: !!ai.agent_enabled,
     provider: ai.provider,
     base_url: ai.base_url,
     model: ai.model,
@@ -540,8 +694,8 @@ async function testAi() {
   aiTest.value = null
   aiTesting.value = true
   try {
-    await api.put('/api/ai/config', aiPayload())
-    const d = await api.post('/api/ai/test', {})
+    // test the form values as they are, without saving them (AI standard §4.2)
+    const d = await api.post('/api/ai/test', aiPayload())
     aiTest.value = { ok: true, ...d }
   } catch (e) {
     aiTest.value = { ok: false, error: e.message || '连接失败' }
@@ -568,6 +722,7 @@ onMounted(async () => {
   loadSecurity()
   loadPasskeys()
   loadAi()
+  loadGeo()
   try {
     Object.assign(health, await api.get('/api/health'))
   } catch (e) {

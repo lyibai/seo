@@ -58,6 +58,13 @@ chown -R root:root "$APP_DIR"
 chmod -R a+rX "$APP_DIR"
 
 python3 -m py_compile "$APP_DIR/backend/app.py"
+# IP geolocation data (ip2region) + fill visits stored without a location (non-fatal)
+SVC_USER="$(systemctl show -p User --value seo-analytics 2>/dev/null || true)"
+SVC_USER="${SVC_USER:-seoanalytics}"
+install -d -o "$SVC_USER" -g "$SVC_USER" "$DATA_DIR/geo" 2>/dev/null || mkdir -p "$DATA_DIR/geo"
+sudo -u "$SVC_USER" env SEO_GEO_DIR="$DATA_DIR/geo" SEO_GEO_API= python3 "$APP_DIR/backend/app.py" \
+  --db "$DATA_DIR/analytics.db" backfill-geo --download --offline-only --wait 0 \
+  || echo "ip2region download/backfill failed; the service retries in the background" >&2
 systemctl restart seo-analytics
 for i in $(seq 1 20); do
   if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then

@@ -132,7 +132,7 @@ def geo_resolver(db_path=None):
     if _geo is None:
         _geo = GeoResolver(db_path=db_path)
     elif db_path and not _geo.service.db_path:
-        _geo.service.db_path = db_path
+        _geo.service.bind_db(db_path)
     return _geo
 
 
@@ -681,17 +681,60 @@ def api_ai_config_put(ctx):
     return ai_module.public_config(conn)
 
 
+def _ai_cfg_with_overrides(conn, body):
+    """Saved AI settings overlaid with unsaved form values (test before saving)."""
+    cfg = dict(ai_module.get_settings(conn))
+    body = body if isinstance(body, dict) else {}
+    prov = str(body.get("provider") or "").strip()
+    if prov:
+        if prov not in ai_module.PROVIDERS:
+            raise ApiError(400, "未知的模型服务商", "invalid_provider")
+        cfg["provider"] = prov
+    url = str(body.get("base_url") or "").strip()
+    if url:
+        if not re.fullmatch(r"https?://[^\s]+", url):
+            raise ApiError(400, "接口地址必须以 http:// 或 https:// 开头", "invalid_base_url")
+        cfg["base_url"] = url[:300]
+    elif prov and ai_module.PROVIDERS[prov].get("base_url"):
+        cfg["base_url"] = ai_module.PROVIDERS[prov]["base_url"]
+    if str(body.get("model") or "").strip():
+        cfg["model"] = clean_text(body.get("model"), 100)
+    if str(body.get("api_key") or "").strip():
+        cfg["api_key"] = str(body["api_key"]).strip()[:300]
+    if body.get("max_tokens") not in (None, ""):
+        try:
+            cfg["max_tokens"] = str(max(0, int(body.get("max_tokens") or 0)) or "")
+        except Exception:
+            pass
+    return cfg
+
+
 @route("POST", r"/api/ai/test")
 def api_ai_test(ctx):
     conn = ctx["conn"]
-    cfg = ai_module.get_settings(conn)
+    cfg = _ai_cfg_with_overrides(conn, ctx["json"]())
     if not cfg.get("base_url") or not cfg.get("model"):
         raise ApiError(400, "请先填写接口地址与模型名称", "ai_not_configured")
     try:
         res = ai_module.test_connection(cfg)
     except RuntimeError as e:
         raise ApiError(502, str(e), "ai_upstream_error")
+    audit(conn, "ai_test", ctx["user"]["username"], f"provider={cfg.get('provider')} model={cfg.get('model')}")
+    conn.commit()
     return res
+
+
+@route("POST", r"/api/ai/models")
+def api_ai_models(ctx):
+    conn = ctx["conn"]
+    cfg = _ai_cfg_with_overrides(conn, ctx["json"]())
+    if not cfg.get("base_url"):
+        raise ApiError(400, "请先填写接口地址", "ai_not_configured")
+    try:
+        models = ai_module.list_models(cfg)
+    except RuntimeError as e:
+        raise ApiError(502, str(e), "ai_upstream_error")
+    return {"models": models}
 
 
 @route("POST", r"/api/ai/chat")

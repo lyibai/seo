@@ -24,7 +24,7 @@
           <MSelect v-model="bot" :options="botOptions" fluid />
         </div>
         <div class="filter-search" style="flex: 1; min-width: 180px">
-          <MInput v-model="q" placeholder="搜索路径 / IP / 来源 / 浏览器…" clearable fluid @keyup.enter="search" />
+          <MInput v-model="q" placeholder="搜索路径 / IP / 地区 / 运营商 / 来源…" clearable fluid @keyup.enter="search" />
         </div>
         <MButton class="filter-query" type="primary" label="查询" @click="search" />
       </div>
@@ -40,10 +40,11 @@
               <th>访客 IP</th>
               <th>页面路径</th>
               <th>来源</th>
-              <th>地区</th>
+              <th>IP 归属地</th>
               <th>设备 / 系统 / 浏览器</th>
               <th>标记</th>
               <th class="num">停留</th>
+              <th></th>
             </tr>
           </thead>
           <tbody>
@@ -63,7 +64,12 @@
                 <span class="tag">{{ channelLabel(r.channel) }}</span>
                 <span v-if="r.ref_host" class="muted" style="font-size: 11px; margin-top: 2px">{{ r.ref_host }}</span>
               </td>
-              <td class="text-sm" style="white-space: nowrap" data-label="地区">{{ r.country ? `${flagEmoji(r.country)} ${countryName(r.country)}` : '—' }}<span v-if="r.city" class="muted"> · {{ r.city }}</span></td>
+              <td class="text-sm" data-label="IP 归属地">
+                <div class="geo-cell">
+                  <span :class="{ muted: !r.country }">{{ r.country ? geoLabel(r) : '未知' }}</span>
+                  <span v-if="r.isp" class="muted geo-isp">{{ r.isp }}</span>
+                </div>
+              </td>
               <td class="text-sm" data-label="设备">{{ deviceLabel(r.device) }} · {{ r.os }} · {{ r.browser }}</td>
               <td data-label="标记" :class="{ 'cell-empty': !r.is_new && !r.is_bot && !r.utm_source }">
                 <div class="flex gap-8 wrap">
@@ -73,6 +79,9 @@
                 </div>
               </td>
               <td class="num text-sm" data-label="停留">{{ r.duration_ms ? fmtDuration(r.duration_ms / 1000) : '—' }}</td>
+              <td data-label="访客路径">
+                <button class="link-btn" type="button" @click="openJourney(r)">访客路径</button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -94,6 +103,39 @@
         <MPagination v-model="page" :total-records="total" :rows="rows" @update:model-value="load" />
       </div>
     </div>
+
+    <MDialog v-model="journeyOpen" title="访客路径" :width="640">
+      <div v-if="journeyLoading" class="loading-block">正在加载…</div>
+      <div v-else-if="journey && journey.summary" class="journey">
+        <div class="journey-summary">
+          <div><span class="muted">归属地</span><b>{{ geoLabel(journey.summary) }}</b><span v-if="journey.summary.isp" class="muted"> · {{ journey.summary.isp }}</span></div>
+          <div><span class="muted">设备</span><b>{{ deviceLabel(journey.summary.device) }} · {{ journey.summary.os }} · {{ journey.summary.browser }}</b></div>
+          <div><span class="muted">访问</span><b>{{ journey.summary.sessions }} 次会话 · {{ journey.summary.pageviews }} 次浏览</b></div>
+          <div><span class="muted">首次 / 最近</span><b>{{ fmtDateTime(journey.summary.first_seen) }} → {{ fmtDateTime(journey.summary.last_seen) }}</b></div>
+          <div v-if="journey.summary.lang || journey.summary.screen"><span class="muted">语言 / 屏幕</span><b>{{ langLabel(journey.summary.lang) }} · {{ journey.summary.screen || '—' }}</b></div>
+        </div>
+        <div v-for="sess in journey.sessions" :key="sess.session_id" class="journey-session">
+          <div class="journey-head">
+            <b>{{ fmtDateTime(sess.start) }}</b>
+            <span class="muted text-sm">{{ sess.pageviews }} 页 · {{ sess.duration_ms ? fmtDuration(sess.duration_ms / 1000) : '停留未知' }} · 来源 {{ channelLabel(sess.source) }}</span>
+          </div>
+          <ol class="journey-steps">
+            <li v-for="(pg, pi) in sess.pages" :key="pi">
+              <span class="mono text-sm muted">{{ fmtDateTime(pg.ts, true).slice(-8) }}</span>
+              <span class="journey-path" :title="pg.title || pg.path">{{ pg.path }}</span>
+              <span v-if="pg.title" class="muted text-sm journey-title">{{ pg.title }}</span>
+            </li>
+            <li v-for="(ev, ei) in sess.events" :key="'e' + ei" class="journey-event">
+              <span class="mono text-sm muted">{{ fmtDateTime(ev.ts, true).slice(-8) }}</span>
+              <span class="tag blue mono">{{ ev.name }}</span>
+              <span class="muted text-sm">{{ ev.path }}</span>
+            </li>
+          </ol>
+        </div>
+        <div class="text-sm muted">访客标识为匿名随机 ID，不含个人信息；最多显示最近 200 次浏览。</div>
+      </div>
+      <div v-else class="empty-block"><div class="empty-desc">{{ journeyError || '没有找到该访客的记录' }}</div></div>
+    </MDialog>
 
     <MDialog v-model="clearOpen" title="清空站点数据" :width="440">
       <div v-if="currentSite">
@@ -124,7 +166,7 @@ import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { loadSites, state } from '../store'
 import {
-  channelLabel, countryName, dateInputValue, deviceLabel, flagEmoji, fmtDateTime, fmtDuration, fmtNum, rangeParams,
+  channelLabel, dateInputValue, deviceLabel, fmtDateTime, fmtDuration, fmtNum, geoLabel, langLabel, rangeParams,
 } from '../utils'
 
 const route = useRoute()
@@ -164,6 +206,24 @@ const showFullIp = ref(false)
 const clearOpen = ref(false)
 const clearing = ref(false)
 const confirmText = ref('')
+const journeyOpen = ref(false)
+const journeyLoading = ref(false)
+const journey = ref(null)
+const journeyError = ref('')
+
+async function openJourney(r) {
+  journeyOpen.value = true
+  journeyLoading.value = true
+  journey.value = null
+  journeyError.value = ''
+  try {
+    journey.value = await api.get('/api/visitor', { id: r.visitor_id, site: r.site_id })
+  } catch (e) {
+    journeyError.value = e.message || '加载失败'
+  } finally {
+    journeyLoading.value = false
+  }
+}
 
 function initCustom() {
   const end = new Date()
