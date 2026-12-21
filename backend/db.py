@@ -6,7 +6,7 @@ import sqlite3
 import string
 import time
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -146,6 +146,98 @@ CREATE TABLE IF NOT EXISTS geo_cache (
     ts      INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS goals (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'page',
+    match      TEXT NOT NULL DEFAULT 'exact',
+    value      TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS funnels (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    steps      TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS perf (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id   TEXT NOT NULL,
+    ts        INTEGER NOT NULL,
+    pv_id     TEXT NOT NULL DEFAULT '',
+    path      TEXT NOT NULL DEFAULT '',
+    ttfb      INTEGER,
+    fcp       INTEGER,
+    lcp       INTEGER,
+    inp       INTEGER,
+    cls       INTEGER,
+    load_ms   INTEGER,
+    device    TEXT NOT NULL DEFAULT '',
+    browser   TEXT NOT NULL DEFAULT '',
+    country   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS errors (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id   TEXT NOT NULL,
+    ts        INTEGER NOT NULL,
+    kind      TEXT NOT NULL DEFAULT 'js',
+    path      TEXT NOT NULL DEFAULT '',
+    message   TEXT NOT NULL DEFAULT '',
+    source    TEXT NOT NULL DEFAULT '',
+    line      INTEGER NOT NULL DEFAULT 0,
+    col       INTEGER NOT NULL DEFAULT 0,
+    fp        TEXT NOT NULL DEFAULT '',
+    referrer  TEXT NOT NULL DEFAULT '',
+    browser   TEXT NOT NULL DEFAULT '',
+    os        TEXT NOT NULL DEFAULT '',
+    device    TEXT NOT NULL DEFAULT '',
+    visitor_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    site_id     TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL,
+    threshold   REAL NOT NULL DEFAULT 50,
+    window_h    INTEGER NOT NULL DEFAULT 1,
+    min_base    INTEGER NOT NULL DEFAULT 20,
+    cooldown_h  INTEGER NOT NULL DEFAULT 6,
+    channels    TEXT NOT NULL DEFAULT '[]',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    last_fired  INTEGER NOT NULL DEFAULT 0,
+    last_state  TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS alert_events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id  INTEGER NOT NULL,
+    ts        INTEGER NOT NULL,
+    site_id   TEXT NOT NULL DEFAULT '',
+    title     TEXT NOT NULL DEFAULT '',
+    detail    TEXT NOT NULL DEFAULT '',
+    delivery  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        INTEGER NOT NULL,
+    period    TEXT NOT NULL DEFAULT 'weekly',
+    start     INTEGER NOT NULL,
+    end       INTEGER NOT NULL,
+    site_id   TEXT NOT NULL DEFAULT '',
+    title     TEXT NOT NULL DEFAULT '',
+    content   TEXT NOT NULL DEFAULT '',
+    ai_summary TEXT NOT NULL DEFAULT '',
+    delivery  TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     ts     INTEGER NOT NULL,
@@ -165,6 +257,13 @@ CREATE INDEX IF NOT EXISTS idx_pv_ip ON pageviews(ip);
 CREATE INDEX IF NOT EXISTS idx_pv_nogeo ON pageviews(country, ip);
 CREATE INDEX IF NOT EXISTS idx_ev_site_ts ON events(site_id, ts);
 CREATE INDEX IF NOT EXISTS idx_ev_site_name ON events(site_id, name, ts);
+CREATE INDEX IF NOT EXISTS idx_goals_site ON goals(site_id);
+CREATE INDEX IF NOT EXISTS idx_funnels_site ON funnels(site_id);
+CREATE INDEX IF NOT EXISTS idx_perf_site_ts ON perf(site_id, ts);
+CREATE INDEX IF NOT EXISTS idx_err_site_ts ON errors(site_id, ts);
+CREATE INDEX IF NOT EXISTS idx_err_site_fp ON errors(site_id, fp, ts);
+CREATE INDEX IF NOT EXISTS idx_alert_ev_ts ON alert_events(ts);
+CREATE INDEX IF NOT EXISTS idx_reports_ts ON reports(ts);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
 CREATE INDEX IF NOT EXISTS idx_ai_pending_user ON ai_pending(user_id);

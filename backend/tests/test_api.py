@@ -1148,3 +1148,181 @@ class AiAgentTests(unittest.TestCase):
             self.assertEqual(res["verified_by"], "totp")
         finally:
             ai_module._post = original_post
+
+
+class InsightsTests(ApiTests):
+    """Goals, funnels, Web Vitals, errors, comparison, alerts and reports."""
+    test_full_flow = None
+    test_static_spa_and_security_headers = None
+
+    def test_goals_funnels_perf_errors_alerts_reports(self):
+        import notify
+        self.login()
+        st, d = self.request("POST", "/api/sites", {"name": "Shop", "domain": "shop.example.net"})
+        self.assertEqual(st, 200)
+        token, sid = d["site"]["token"], d["site"]["id"]
+        origin = "https://shop.example.net"
+
+        def pv(pid, sess, vid, path, ua=CHROME_MAC):
+            self.assertEqual(self.collect({"t": "pageview", "sid": sess, "vid": vid, "pid": pid,
+                                           "u": origin + path}, ua=ua, origin=origin, token=token), 204)
+
+        # session A: / -> /pricing -> signup event ; session B: / -> /pricing ; session C: /pricing -> / (wrong order)
+        pv("pidA00000001", "sessA0000001", "visitorA00001", "/")
+        pv("pidA00000002", "sessA0000001", "visitorA00001", "/pricing")
+        self.assertEqual(self.collect({"t": "event", "n": "signup", "sid": "sessA0000001", "vid": "visitorA00001",
+                                       "u": origin + "/pricing"}, origin=origin, token=token), 204)
+        pv("pidB00000001", "sessB0000001", "visitorB00001", "/")
+        pv("pidB00000002", "sessB0000001", "visitorB00001", "/pricing")
+        pv("pidC00000001", "sessC0000001", "visitorC00001", "/pricing")
+        time.sleep(1.1)
+        pv("pidC00000002", "sessC0000001", "visitorC00001", "/")
+
+        # goals
+        st, _ = self.request("POST", f"/api/sites/{sid}/goals", {"name": "注册", "kind": "event", "value": "signup"})
+        self.assertEqual(st, 200)
+        st, _ = self.request("POST", f"/api/sites/{sid}/goals", {"name": "看价格", "kind": "page", "match": "prefix", "value": "/pricing"})
+        self.assertEqual(st, 200)
+        st, d = self.request("POST", f"/api/sites/{sid}/goals", {"name": "坏", "kind": "page", "match": "regex", "value": "/x"})
+        self.assertEqual(st, 400)
+        st, d = self.request("GET", f"/api/sites/{sid}/goals?days=1")
+        self.assertEqual(st, 200)
+        self.assertEqual(d["total_sessions"], 3)
+        by = {g["name"]: g for g in d["goals"]}
+        self.assertEqual(by["注册"]["sessions"], 1)
+        self.assertEqual(by["看价格"]["sessions"], 3)
+        self.assertAlmostEqual(by["注册"]["rate"], 33.33, places=1)
+
+        # funnel: / -> /pricing -> signup (ordered, per session)
+        steps = [{"kind": "page", "value": "/"}, {"kind": "page", "value": "/pricing"}, {"kind": "event", "value": "signup"}]
+        st, d = self.request("POST", f"/api/sites/{sid}/funnels", {"name": "注册漏斗", "steps": steps})
+        self.assertEqual(st, 200)
+        fid = d["id"]
+        st, d = self.request("GET", f"/api/sites/{sid}/funnels/{fid}/report?days=1")
+        self.assertEqual(st, 200)
+        self.assertEqual([s["sessions"] for s in d["steps"]], [3, 2, 1])
+        self.assertEqual(d["conversion"], 33.3)
+        st, _ = self.request("POST", f"/api/sites/{sid}/funnels", {"name": "x", "steps": steps[:1]})
+        self.assertEqual(st, 400)
+
+        # Web Vitals: one sample per page view, out-of-range values dropped
+        perf = {"t": "perf", "pid": "pidA00000001", "u": origin + "/", "ttfb": 300, "fcp": 900, "lcp": 2100,
+                "inp": 120, "cls": 0.05, "load": 1800}
+        self.assertEqual(self.collect(perf, origin=origin, token=token), 204)
+        self.assertEqual(self.collect(dict(perf, lcp=9999), origin=origin, token=token), 204)  # duplicate pid ignored
+        self.assertEqual(self.collect({"t": "perf", "pid": "pidB00000001", "u": origin + "/", "lcp": 5200,
+                                       "cls": 0.4, "inp": -5}, origin=origin, token=token), 204)
+        self.assertEqual(self.collect({"t": "perf", "pid": "pidZ", "lcp": 1000}, ua=GOOGLEBOT, origin=origin, token=token), 204)
+        st, d = self.request("GET", f"/api/perf?site={sid}&days=1")
+        self.assertEqual(st, 200)
+        self.assertEqual(d["samples"], 2)
+        self.assertEqual(d["metrics"]["inp"]["samples"], 1)
+        self.assertEqual(d["metrics"]["cls"]["dist"]["poor"], 50.0)
+        self.assertIn(d["metrics"]["lcp"]["rating"], ("good", "needs", "poor"))
+
+        # errors: grouped by fingerprint, numbers normalised, 404s separate
+        for n in (1, 2):
+            self.assertEqual(self.collect({"t": "error", "k": "js", "m": f"Cannot read properties of undefined (reading 'x{n}')",
+                                           "src": origin + "/app.js?v=1", "ln": 10, "vid": f"visitorE{n}000001",
+                                           "u": origin + "/"}, origin=origin, token=token), 204)
+        self.assertEqual(self.collect({"t": "error", "k": "404", "u": origin + "/missing", "m": "404"},
+                                      origin=origin, token=token), 204)
+        self.assertEqual(self.collect({"t": "error", "k": "weird", "m": "x"}, origin=origin, token=token), 204)
+        st, d = self.request("GET", f"/api/errors?site={sid}&days=1")
+        self.assertEqual(st, 200)
+        self.assertEqual(d["total"], 2)
+        self.assertEqual(len(d["groups"]), 1)
+        self.assertEqual(d["groups"][0]["visitors"], 2)
+        self.assertEqual(d["groups"][0]["source"], origin + "/app.js")
+        st, d = self.request("GET", f"/api/errors?site={sid}&days=1&kind=404")
+        self.assertEqual(d["groups"][0]["sample_path"], "/missing")
+        fp = d["groups"][0]["fp"]
+        st, d = self.request("GET", f"/api/errors/samples?site={sid}&fp={fp}")
+        self.assertEqual(len(d["samples"]), 1)
+
+        # batch ingest: 404 / 5xx hits become diagnostics, not page views
+        st, d = self.request("POST", "/api/collect/batch", {"hits": [
+            {"s": token, "h": "shop.example.net", "p": "/gone", "ip": "198.51.100.7", "ua": CHROME_MAC, "st": 404},
+            {"s": token, "h": "shop.example.net", "p": "/api/x", "ip": "198.51.100.7", "ua": CHROME_MAC, "st": 502},
+        ]})
+        self.assertEqual((st, d["accepted"]), (200, 2))
+        st, d = self.request("GET", f"/api/errors?site={sid}&days=1&kind=5xx")
+        self.assertEqual(d["total"], 1)
+
+        # comparison series
+        st, d = self.request("GET", f"/api/stats?site={sid}&days=7&compare=prev")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(d["compare"]["timeseries"]), len(d["timeseries"]))
+        st, d = self.request("GET", f"/api/stats?site={sid}&days=7&compare=yoy")
+        self.assertEqual(d["compare"]["mode"], "yoy")
+        self.assertEqual(d["prev"]["pv"], 0)
+
+        # notification channels: https only, never pointing into the local network; secrets masked
+        st, d = self.request("POST", "/api/notify/channels", {"type": "wecom", "url": "http://example.com/hook"})
+        self.assertEqual(st, 400)
+        st, d = self.request("POST", "/api/notify/channels", {"type": "webhook", "url": "https://127.0.0.1/hook"})
+        self.assertEqual(st, 400)
+        st, d = self.request("POST", "/api/notify/channels", {"type": "email", "name": "运维", "to": "a@example.com; b@example.com"})
+        self.assertEqual(st, 200)
+        cid = d["id"]
+        st, d = self.request("PUT", "/api/notify/smtp", {"host": "smtp.example.com", "port": 465, "security": "ssl",
+                                                       "user": "u@example.com", "password": "pw-secret"})
+        self.assertEqual(st, 200)
+        st, d = self.request("GET", "/api/notify")
+        self.assertTrue(d["smtp"]["has_password"])
+        self.assertNotIn("pw-secret", json.dumps(d))
+        self.assertEqual(d["channels"][0]["to"], ["a@example.com", "b@example.com"])
+
+        # alert rule: dry-run check sends nothing
+        st, d = self.request("POST", "/api/alerts", {"kind": "error_spike", "site_id": sid, "threshold": 2,
+                                                   "window_h": 1, "channels": [cid]})
+        self.assertEqual(st, 200)
+        aid = d["id"]
+        st, d = self.request("POST", f"/api/alerts/{aid}/check")
+        self.assertEqual(st, 200)
+        self.assertTrue(d["results"][0]["firing"])
+        # real run: delivery attempted (SMTP host does not exist -> recorded as failed, no crash)
+        sent = []
+        orig = notify.send_to_channel
+        notify.send_to_channel = lambda conn, ch, title, text: sent.append((ch["id"], title)) or True
+        try:
+            conn = db.connect(self.db_path)
+            fired = notify.run_alerts(conn)
+            again = notify.run_alerts(conn)  # cooldown: no second message
+            conn.close()
+        finally:
+            notify.send_to_channel = orig
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(again, [])
+        self.assertEqual(sent[0][0], cid)
+        st, d = self.request("GET", "/api/alerts/history")
+        self.assertEqual(len(d["events"]), 1)
+        self.assertTrue(d["events"][0]["delivery"][0]["ok"])
+
+        # reports
+        st, d = self.request("PUT", "/api/reports/config", {"enabled": True, "period": "daily", "hour": 0,
+                                                          "tz": "Asia/Shanghai", "channels": [cid, "ch_nope"]})
+        self.assertEqual(st, 200)
+        self.assertEqual(d["report"]["channels"], [cid])
+        st, _ = self.request("PUT", "/api/reports/config", {"tz": "Mars/Base"})
+        self.assertEqual(st, 400)
+        st, d = self.request("POST", "/api/reports/generate", {"period": "weekly", "send": False})
+        self.assertEqual(st, 200)
+        self.assertIn("核心指标", d["content"])
+        st, d = self.request("GET", "/api/reports")
+        self.assertEqual(len(d["reports"]), 1)
+        conn = db.connect(self.db_path)
+        due, key = notify.report_due(conn)
+        self.assertTrue(due)
+        notify._put(conn, "report.last_key", key)
+        conn.commit()
+        self.assertFalse(notify.report_due(conn)[0])
+        conn.close()
+
+        # deleting the site removes goals, funnels and diagnostics
+        st, _ = self.request("DELETE", f"/api/sites/{sid}")
+        self.assertEqual(st, 200)
+        conn = db.connect(self.db_path)
+        for t in ("goals", "funnels", "perf", "errors"):
+            self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {t} WHERE site_id=?", (sid,)).fetchone()[0], 0, t)
+        conn.close()

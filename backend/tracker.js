@@ -1,4 +1,4 @@
-/*! Lyb Analytics tracker v1 — cookieless, first-party friendly, ~3KB */
+/*! Lyb Analytics tracker v2 — cookieless, first-party friendly: pageviews, events, Web Vitals, errors */
 (function () {
   "use strict";
   var script = document.currentScript;
@@ -21,7 +21,10 @@
     auto: script.getAttribute("data-auto") !== "false",
     dnt: script.getAttribute("data-dnt") !== "false",
     outbound: script.getAttribute("data-outbound") !== "false",
-    spa: script.getAttribute("data-spa") !== "false"
+    spa: script.getAttribute("data-spa") !== "false",
+    perf: script.getAttribute("data-perf") !== "false",
+    errors: script.getAttribute("data-errors") !== "false",
+    nf: script.getAttribute("data-404") !== "false"
   };
   if (cfg.dnt && (navigator.doNotTrack === "1" || window.doNotTrack === "1" || navigator.msDoNotTrack === "1")) return;
   if (document.visibilityState === "prerender") return;
@@ -142,8 +145,109 @@
 
   function markEngaged() { state.engaged = true; }
 
+  // ---- front-end errors (max 10 per page view, same message once) ----
+  var errSent = 0, errSeen = {};
+  function reportError(kind, msg, src, ln, cn) {
+    if (!cfg.errors || errSent >= 10) return;
+    msg = String(msg || "").slice(0, 300);
+    src = String(src || "").split("?")[0].slice(0, 300);
+    if (kind !== "resource" && (!msg || (/^Script error\.?$/i.test(msg) && !src))) return;
+    var key = kind + "|" + msg + "|" + src + "|" + ln;
+    if (errSeen[key]) return;
+    errSeen[key] = 1;
+    errSent++;
+    send("error", { k: kind, m: msg, src: src, ln: ln || 0, cn: cn || 0 });
+  }
+
+  function notFound() {
+    if (!cfg.nf) return;
+    send("error", { k: "404", m: (document.title || "").slice(0, 180) });
+  }
+
+  function looksLike404() {
+    var meta = document.querySelector('meta[name="lyb-analytics"]');
+    if (meta && /404|not-?found/i.test(meta.getAttribute("content") || "")) return true;
+    if (script.getAttribute("data-notfound") === "true") return true;
+    var t = document.title || "";
+    return /^\s*404\b|\b404\s*$|page not found|页面不存在|页面未找到|找不到(该)?页面/i.test(t);
+  }
+
+  // ---- Web Vitals (first hard load only) ----
+  var vit = { sent: false, pid: "", lcp: null, cls: 0, inp: null, fcp: null, sw: 0, swFirst: 0, swLast: 0, ia: {} };
+  function observe(type, cb, opts) {
+    try {
+      if (!window.PerformanceObserver || (PerformanceObserver.supportedEntryTypes || []).indexOf(type) < 0) return;
+      var po = new PerformanceObserver(function (list) { list.getEntries().forEach(cb); });
+      var o = { type: type, buffered: true };
+      if (opts) for (var k in opts) o[k] = opts[k];
+      po.observe(o);
+    } catch (e) {}
+  }
+  function startVitals() {
+    if (!cfg.perf) return;
+    vit.pid = state.pid;
+    observe("largest-contentful-paint", function (e) { vit.lcp = e.renderTime || e.startTime; });
+    observe("paint", function (e) { if (e.name === "first-contentful-paint") vit.fcp = e.startTime; });
+    observe("layout-shift", function (e) {
+      if (e.hadRecentInput) return;
+      // session windows: gap < 1s and window < 5s; CLS = largest window
+      if (vit.sw && e.startTime - vit.swLast < 1000 && e.startTime - vit.swFirst < 5000) {
+        vit.sw += e.value;
+      } else {
+        vit.sw = e.value;
+        vit.swFirst = e.startTime;
+      }
+      vit.swLast = e.startTime;
+      if (vit.sw > vit.cls) vit.cls = vit.sw;
+    });
+    observe("event", function (e) {
+      if (!e.interactionId) return;
+      var d = vit.ia[e.interactionId] || 0;
+      if (e.duration > d) vit.ia[e.interactionId] = e.duration;
+    }, { durationThreshold: 40 });
+  }
+  function sendVitals() {
+    if (!cfg.perf || vit.sent || !vit.pid) return;
+    vit.sent = true;
+    var nav = null;
+    try { nav = performance.getEntriesByType("navigation")[0]; } catch (e) {}
+    var act = (nav && nav.activationStart) || 0;
+    var ia = [], k;
+    for (k in vit.ia) if (Object.prototype.hasOwnProperty.call(vit.ia, k)) ia.push(vit.ia[k]);
+    ia.sort(function (a, b) { return b - a; });
+    var inp = ia.length ? ia[Math.min(ia.length - 1, Math.floor(ia.length / 50))] : null;
+    var r = function (v) { return v == null ? null : Math.max(0, Math.round(v - act)); };
+    send("perf", {
+      pid: vit.pid,
+      ttfb: nav ? r(nav.responseStart) : null,
+      fcp: r(vit.fcp),
+      lcp: r(vit.lcp),
+      inp: inp == null ? null : Math.round(inp),
+      cls: Math.round(vit.cls * 10000) / 10000,
+      load: nav && nav.loadEventEnd > 0 ? r(nav.loadEventEnd) : null
+    });
+  }
+
+  if (cfg.errors) {
+    window.addEventListener("error", function (e) {
+      var t = e && e.target;
+      if (t && t !== window && (t.src || t.href) && t.tagName) {
+        reportError("resource", t.tagName.toLowerCase() + " 加载失败", t.src || t.href, 0, 0);
+      } else if (e) {
+        reportError("js", e.message, e.filename, e.lineno, e.colno);
+      }
+    }, true);
+    window.addEventListener("unhandledrejection", function (e) {
+      var r = e && e.reason;
+      var msg = r && (r.message || (typeof r === "string" ? r : "")) || "Unhandled promise rejection";
+      reportError("promise", msg, r && r.fileName || "", r && r.lineNumber || 0, 0);
+    });
+  }
+
   if (cfg.auto) {
     pageview();
+    startVitals();
+    if (looksLike404()) notFound();
     document.addEventListener("click", function (e) {
       markEngaged();
       if (!cfg.outbound) return;
@@ -180,11 +284,16 @@
       window.addEventListener("popstate", onUrlChange);
     }
 
-    var flush = function () { if (document.visibilityState === "hidden") ping(true); };
+    var flush = function () { if (document.visibilityState === "hidden") { ping(true); sendVitals(); } };
     document.addEventListener("visibilitychange", flush);
-    window.addEventListener("pagehide", function () { ping(true); });
+    window.addEventListener("pagehide", function () { ping(true); sendVitals(); });
     window.addEventListener("beforeunload", function () { ping(true); });
   }
 
-  window.lybAnalytics = { track: track, pageview: pageview };
+  window.lybAnalytics = {
+    track: track,
+    pageview: pageview,
+    notFound: notFound,
+    error: function (msg, extra) { reportError("js", msg, extra && extra.source, extra && extra.line, 0); }
+  };
 })();

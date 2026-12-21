@@ -597,6 +597,13 @@ def prune_data(conn, default_retention_days=365, max_rows_per_site=300_000, hard
         cutoff = now - days * DAY
         removed_pv += conn.execute("DELETE FROM pageviews WHERE site_id=? AND ts < ?", (s["id"], cutoff)).rowcount
         removed_ev += conn.execute("DELETE FROM events WHERE site_id=? AND ts < ?", (s["id"], cutoff)).rowcount
+        # performance samples and error reports are diagnostics: keep at most 90 days
+        diag_cutoff = max(cutoff, now - 90 * DAY)
+        for table in ("perf", "errors"):
+            try:
+                conn.execute(f"DELETE FROM {table} WHERE site_id=? AND ts < ?", (s["id"], diag_cutoff))
+            except Exception:
+                pass
         if max_rows_per_site and max_rows_per_site > 0:
             cnt = conn.execute("SELECT COUNT(*) AS c FROM pageviews WHERE site_id=?", (s["id"],)).fetchone()["c"]
             if cnt > max_rows_per_site:
@@ -609,6 +616,11 @@ def prune_data(conn, default_retention_days=365, max_rows_per_site=300_000, hard
     removed_pv += conn.execute("DELETE FROM pageviews WHERE ts < ?", (now - hard_cap_days * DAY,)).rowcount
     removed_ev += conn.execute("DELETE FROM events WHERE ts < ?", (now - hard_cap_days * DAY,)).rowcount
     conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+    for table, keep_days in (("alert_events", 180), ("reports", 400)):
+        try:
+            conn.execute(f"DELETE FROM {table} WHERE ts < ?", (now - keep_days * DAY,))
+        except Exception:
+            pass
     conn.commit()
     return {"pageviews": removed_pv, "events": removed_ev}
 

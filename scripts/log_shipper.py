@@ -147,7 +147,15 @@ def build_hit(line, token_map, default_token=""):
         "ua": ua,
         "r": str(rec.get("ref") or "")[:800],
         "pid": pid,
+        "st": _status(rec.get("status")),
     }
+
+
+def _status(v):
+    try:
+        return int(str(v).strip()[:3])
+    except Exception:
+        return 0
 
 
 def post_batch(endpoint, hits, timeout=20):

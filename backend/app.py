@@ -78,6 +78,9 @@ from db import (  # noqa: E402
 from stats import build_stats, prune_data, resolve_range, site_activity, visitor_journey, visits_page  # noqa: E402
 from ua import is_bot  # noqa: E402
 from geo import backfill as geo_backfill  # noqa: E402
+import insights  # noqa: E402
+import notify  # noqa: E402
+from insights import clear_site_diagnostics  # noqa: E402
 import ipaddress  # noqa: E402
 
 VERSION = "1.0.0"
@@ -927,6 +930,7 @@ def _ai_apply_action(conn, ctx, act):
                 raise ApiError(404, f"站点不存在：{args.get('site')}", "not_found")
             pv = conn.execute("DELETE FROM pageviews WHERE site_id=?", (site["id"],)).rowcount
             ev = conn.execute("DELETE FROM events WHERE site_id=?", (site["id"],)).rowcount
+            clear_site_diagnostics(conn, site["id"])
             audit(conn, "clear_site", user["username"], f"{site['id']} pv={pv} ev={ev} (ai)")
             return {**base, "ok": True, "result": {
                 "site_id": site["id"], "name": site["name"],
@@ -1185,6 +1189,7 @@ def api_delete_site(ctx):
         raise ApiError(404, "站点不存在", "not_found")
     conn.execute("DELETE FROM pageviews WHERE site_id=?", (sid,))
     conn.execute("DELETE FROM events WHERE site_id=?", (sid,))
+    clear_site_diagnostics(conn, sid, definitions=True)
     conn.execute("DELETE FROM sites WHERE id=?", (sid,))
     audit(conn, "delete_site", ctx["user"]["username"], f"{sid} {site['domain']}")
     conn.commit()
@@ -1244,6 +1249,17 @@ def api_stats(ctx):
     }
     data = build_stats(conn, site, params, filters)
     data["filters"] = filters
+    compare = query_param(qs, "compare", "prev")
+    if compare in ("prev", "yoy"):
+        rng = resolve_range(params, site)
+        prev = insights.prev_timeseries(conn, site["id"] if site else None, rng, filters, compare)
+        data["compare"] = {"mode": compare, "start": prev["start"], "end": prev["end"], "timeseries": prev["series"]}
+        if compare == "yoy":
+            from stats import _pct as _p, _events_total
+            ptot = insights.totals_between(conn, site["id"] if site else None, prev["start"], prev["end"], filters)
+            ptot["events"] = _events_total(conn, site["id"] if site else None, prev["start"], prev["end"], filters)
+            data["prev"] = ptot
+            data["change"] = {k: _p(data["totals"].get(k, 0), ptot.get(k, 0)) for k in data["change"]}
     return data
 
 
@@ -1355,6 +1371,26 @@ def api_collect(ctx):
     geo = geo_resolver()
     bot = 1 if is_bot(ua) else 0
 
+    if kind in ("perf", "error"):
+        settings = site.get("settings") or {}
+        if bot or settings.get(f"track_{kind}") is False:
+            return {"_status": 204}
+        if kind == "perf":
+            rec = insights.build_perf(site, payload, ua)
+            if rec and not excluded_by_settings(site, rec["path"]):
+                pid = rec["pv_id"]
+                if pid:
+                    row = conn.execute("SELECT country FROM pageviews WHERE id=? AND site_id=?", (pid, site["id"])).fetchone()
+                    rec["country"] = row["country"] if row else ""
+                insights.insert_perf(conn, rec)
+                conn.commit()
+        else:
+            rec = insights.build_error(site, payload, ip, ua, secret)
+            if rec and not excluded_by_settings(site, rec["path"]):
+                insights.insert_error(conn, rec)
+                conn.commit()
+        return {"_status": 204}
+
     if kind == "event":
         if bot:
             return {"_status": 204}
@@ -1464,6 +1500,28 @@ def api_collect_batch(ctx):
             "lg": hit.get("lg") or "",
             "pid": hit.get("pid"),
         }
+        try:
+            status = int(hit.get("st") or 0)
+        except Exception:
+            status = 0
+        if status == 404 or status >= 500:
+            # not a page view: keep it as a diagnostic record (404 page / server error)
+            if not is_bot(ua):
+                rec = insights.build_error(site, {
+                    "k": "404" if status == 404 else "5xx", "p": payload_hit["p"], "r": payload_hit["r"],
+                    "m": f"HTTP {status}", "src": "server",
+                }, ip, ua, secret)
+                if rec:
+                    if hit.get("ts"):
+                        try:
+                            t = int(hit["ts"])
+                            if abs(t - rec["ts"]) < 2 * 86400:
+                                rec["ts"] = t
+                        except Exception:
+                            pass
+                    insights.insert_error(conn, rec)
+                    accepted += 1
+            continue
         pv = build_pageview(site, payload_hit, ip, ua, {}, secret, geo, conn=conn)
         pv["is_bot"] = 1 if is_bot(ua) else 0
         if excluded_by_settings(site, pv["path"]):
@@ -1603,6 +1661,370 @@ def api_geo_update_db(ctx):
     return {"ok": True, "message": "已在后台下载最新 IP 离线库，完成后自动生效"}
 
 
+# --------------------------------------------------------------------------- goals / funnels
+
+def _site_required(conn, site_id):
+    site = get_site_by_id(conn, site_id)
+    if not site:
+        raise ApiError(404, "站点不存在", "not_found")
+    return site
+
+
+def _range_from_query(qs, site):
+    params = {"days": query_param(qs, "days", "7"), "from": query_param(qs, "from", ""),
+              "to": query_param(qs, "to", ""), "tz": query_param(qs, "tz", "")}
+    return resolve_range(params, site)
+
+
+def _optional_site(conn, qs):
+    sp = query_param(qs, "site", "all")
+    if sp and sp != "all":
+        return _site_required(conn, sp)
+    return None
+
+
+@route("GET", r"/api/sites/([a-z0-9]{4,16})/goals")
+def api_goals(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    rng = _range_from_query(ctx["query"], site)
+    filters = {"bot": "human"}
+    rep = insights.goal_report(conn, site["id"], rng, filters)
+    rep["funnels"] = insights.list_funnels(conn, site["id"])
+    rep["range"] = {"start": rng["start"], "end": rng["end"], "prev_start": rng["prev_start"], "prev_end": rng["prev_end"]}
+    return rep
+
+
+@route("POST", r"/api/sites/([a-z0-9]{4,16})/goals")
+def api_goal_create(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    try:
+        gid = insights.save_goal(conn, site["id"], ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_goal")
+    audit(conn, "goal_create", ctx["user"]["username"], f"{site['id']} #{gid}")
+    conn.commit()
+    return {"ok": True, "id": gid}
+
+
+@route("PUT", r"/api/sites/([a-z0-9]{4,16})/goals/(\d+)")
+def api_goal_update(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    try:
+        insights.save_goal(conn, site["id"], ctx["json"](), int(ctx["match"][1]))
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_goal")
+    except LookupError as e:
+        raise ApiError(404, str(e), "not_found")
+    audit(conn, "goal_update", ctx["user"]["username"], f"{site['id']} #{ctx['match'][1]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/sites/([a-z0-9]{4,16})/goals/(\d+)")
+def api_goal_delete(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    n = conn.execute("DELETE FROM goals WHERE id=? AND site_id=?", (int(ctx["match"][1]), site["id"])).rowcount
+    if not n:
+        raise ApiError(404, "目标不存在", "not_found")
+    audit(conn, "goal_delete", ctx["user"]["username"], f"{site['id']} #{ctx['match'][1]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/sites/([a-z0-9]{4,16})/funnels")
+def api_funnel_create(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    try:
+        fid = insights.save_funnel(conn, site["id"], ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_funnel")
+    audit(conn, "funnel_create", ctx["user"]["username"], f"{site['id']} #{fid}")
+    conn.commit()
+    return {"ok": True, "id": fid}
+
+
+@route("PUT", r"/api/sites/([a-z0-9]{4,16})/funnels/(\d+)")
+def api_funnel_update(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    try:
+        insights.save_funnel(conn, site["id"], ctx["json"](), int(ctx["match"][1]))
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_funnel")
+    except LookupError as e:
+        raise ApiError(404, str(e), "not_found")
+    audit(conn, "funnel_update", ctx["user"]["username"], f"{site['id']} #{ctx['match'][1]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/sites/([a-z0-9]{4,16})/funnels/(\d+)")
+def api_funnel_delete(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    n = conn.execute("DELETE FROM funnels WHERE id=? AND site_id=?", (int(ctx["match"][1]), site["id"])).rowcount
+    if not n:
+        raise ApiError(404, "漏斗不存在", "not_found")
+    audit(conn, "funnel_delete", ctx["user"]["username"], f"{site['id']} #{ctx['match'][1]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("GET", r"/api/sites/([a-z0-9]{4,16})/funnels/(\d+)/report")
+def api_funnel_report(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    row = conn.execute("SELECT * FROM funnels WHERE id=? AND site_id=?", (int(ctx["match"][1]), site["id"])).fetchone()
+    if not row:
+        raise ApiError(404, "漏斗不存在", "not_found")
+    rng = _range_from_query(ctx["query"], site)
+    steps = json.loads(row["steps"] or "[]")
+    rep = insights.funnel_report(conn, site["id"], steps, rng["start"], rng["end"], {"bot": "human"})
+    rep.update({"id": row["id"], "name": row["name"]})
+    return rep
+
+
+@route("POST", r"/api/sites/([a-z0-9]{4,16})/funnels/preview")
+def api_funnel_preview(ctx):
+    conn = ctx["conn"]
+    site = _site_required(conn, ctx["match"][0])
+    body = ctx["json"]()
+    try:
+        steps = [insights.normalize_step(s) for s in (body.get("steps") or [])][: insights.MAX_FUNNEL_STEPS]
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_funnel")
+    if len(steps) < 2:
+        raise ApiError(400, "漏斗至少需要 2 个步骤", "invalid_funnel")
+    rng = _range_from_query(ctx["query"], site)
+    return insights.funnel_report(conn, site["id"], steps, rng["start"], rng["end"], {"bot": "human"})
+
+
+# --------------------------------------------------------------------------- performance / errors
+
+@route("GET", r"/api/perf")
+def api_perf(ctx):
+    conn = ctx["conn"]
+    qs = ctx["query"]
+    site = _optional_site(conn, qs)
+    rng = _range_from_query(qs, site)
+    device = query_param(qs, "device", "")
+    device = device if device in ("desktop", "mobile", "tablet") else ""
+    return insights.perf_report(conn, site["id"] if site else None, rng["start"], rng["end"], rng["tz"], device)
+
+
+@route("GET", r"/api/errors")
+def api_errors(ctx):
+    conn = ctx["conn"]
+    qs = ctx["query"]
+    site = _optional_site(conn, qs)
+    rng = _range_from_query(qs, site)
+    kind = query_param(qs, "kind", "")
+    return insights.errors_report(conn, site["id"] if site else None, rng["start"], rng["end"], rng["tz"], kind)
+
+
+@route("GET", r"/api/errors/samples")
+def api_error_samples(ctx):
+    conn = ctx["conn"]
+    qs = ctx["query"]
+    site = _optional_site(conn, qs)
+    fp = query_param(qs, "fp", "")
+    if not re.fullmatch(r"[0-9a-f]{16}", fp):
+        raise ApiError(400, "fp 参数不正确", "bad_request")
+    return {"samples": insights.error_samples(conn, site["id"] if site else None, fp)}
+
+
+# --------------------------------------------------------------------------- notifications / alerts / reports
+
+@route("GET", r"/api/notify")
+def api_notify_get(ctx):
+    conn = ctx["conn"]
+    return {
+        "channels": notify.public_channels(conn),
+        "channel_types": notify.CHANNEL_TYPES,
+        "smtp": notify.public_smtp(conn),
+        "alerts": notify.list_alerts(conn),
+        "alert_kinds": notify.ALERT_KINDS,
+        "report": notify.get_report_config(conn),
+        "mask": notify.MASK,
+    }
+
+
+@route("POST", r"/api/notify/channels")
+def api_channel_create(ctx):
+    conn = ctx["conn"]
+    try:
+        cid = notify.save_channel(conn, ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_channel")
+    audit(conn, "notify_channel_create", ctx["user"]["username"], cid)
+    conn.commit()
+    return {"ok": True, "id": cid}
+
+
+@route("PUT", r"/api/notify/channels/(ch_[0-9a-f]{8})")
+def api_channel_update(ctx):
+    conn = ctx["conn"]
+    try:
+        notify.save_channel(conn, ctx["json"](), ctx["match"][0])
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_channel")
+    except LookupError as e:
+        raise ApiError(404, str(e), "not_found")
+    audit(conn, "notify_channel_update", ctx["user"]["username"], ctx["match"][0])
+    conn.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/notify/channels/(ch_[0-9a-f]{8})")
+def api_channel_delete(ctx):
+    conn = ctx["conn"]
+    try:
+        notify.delete_channel(conn, ctx["match"][0])
+    except LookupError as e:
+        raise ApiError(404, str(e), "not_found")
+    audit(conn, "notify_channel_delete", ctx["user"]["username"], ctx["match"][0])
+    conn.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/notify/channels/(ch_[0-9a-f]{8})/test")
+def api_channel_test(ctx):
+    conn = ctx["conn"]
+    ch = next((c for c in notify.get_channels(conn) if c.get("id") == ctx["match"][0]), None)
+    if not ch:
+        raise ApiError(404, "通知渠道不存在", "not_found")
+    try:
+        notify.send_to_channel(conn, ch, "Lyb Analytics 测试消息",
+                               "这是一条测试消息。收到说明通知渠道配置正确。")
+    except RuntimeError as e:
+        audit(conn, "notify_channel_test_failed", ctx["user"]["username"], f"{ch['id']} {e}")
+        conn.commit()
+        raise ApiError(502, f"发送失败：{e}", "notify_failed")
+    audit(conn, "notify_channel_test", ctx["user"]["username"], ch["id"])
+    conn.commit()
+    return {"ok": True}
+
+
+@route("PUT", r"/api/notify/smtp")
+def api_smtp_save(ctx):
+    conn = ctx["conn"]
+    try:
+        notify.save_smtp(conn, ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_smtp")
+    audit(conn, "notify_smtp_update", ctx["user"]["username"], "smtp settings updated")
+    conn.commit()
+    return {"ok": True, "smtp": notify.public_smtp(conn)}
+
+
+@route("POST", r"/api/alerts")
+def api_alert_create(ctx):
+    conn = ctx["conn"]
+    try:
+        aid = notify.save_alert(conn, ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_alert")
+    audit(conn, "alert_create", ctx["user"]["username"], f"#{aid}")
+    conn.commit()
+    return {"ok": True, "id": aid}
+
+
+@route("PUT", r"/api/alerts/(\d+)")
+def api_alert_update(ctx):
+    conn = ctx["conn"]
+    try:
+        notify.save_alert(conn, ctx["json"](), int(ctx["match"][0]))
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_alert")
+    except LookupError as e:
+        raise ApiError(404, str(e), "not_found")
+    audit(conn, "alert_update", ctx["user"]["username"], f"#{ctx['match'][0]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/alerts/(\d+)")
+def api_alert_delete(ctx):
+    conn = ctx["conn"]
+    n = conn.execute("DELETE FROM alerts WHERE id=?", (int(ctx["match"][0]),)).rowcount
+    if not n:
+        raise ApiError(404, "告警规则不存在", "not_found")
+    audit(conn, "alert_delete", ctx["user"]["username"], f"#{ctx['match'][0]}")
+    conn.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/alerts/(\d+)/check")
+def api_alert_check(ctx):
+    """Evaluate one rule now without sending anything (shows what it would report)."""
+    conn = ctx["conn"]
+    aid = int(ctx["match"][0])
+    if not conn.execute("SELECT 1 FROM alerts WHERE id=?", (aid,)).fetchone():
+        raise ApiError(404, "告警规则不存在", "not_found")
+    return {"results": notify.run_alerts(conn, only_id=aid, dry_run=True)}
+
+
+@route("GET", r"/api/alerts/history")
+def api_alert_history(ctx):
+    try:
+        limit = int(query_param(ctx["query"], "limit", "100"))
+    except ValueError:
+        limit = 100
+    return {"events": notify.alert_history(ctx["conn"], limit)}
+
+
+@route("PUT", r"/api/reports/config")
+def api_report_config(ctx):
+    conn = ctx["conn"]
+    try:
+        cfg = notify.save_report_config(conn, ctx["json"]())
+    except ValueError as e:
+        raise ApiError(400, str(e), "invalid_report")
+    audit(conn, "report_config_update", ctx["user"]["username"],
+          f"enabled={cfg['enabled']} period={cfg['period']} channels={len(cfg['channels'])}")
+    conn.commit()
+    return {"ok": True, "report": cfg}
+
+
+@route("GET", r"/api/reports")
+def api_reports(ctx):
+    return {"reports": notify.list_reports(ctx["conn"])}
+
+
+@route("GET", r"/api/reports/(\d+)")
+def api_report_get(ctx):
+    row = ctx["conn"].execute("SELECT * FROM reports WHERE id=?", (int(ctx["match"][0]),)).fetchone()
+    if not row:
+        raise ApiError(404, "报告不存在", "not_found")
+    d = dict(row)
+    try:
+        d["delivery"] = json.loads(d["delivery"] or "[]")
+    except Exception:
+        d["delivery"] = []
+    return d
+
+
+@route("POST", r"/api/reports/generate")
+def api_report_generate(ctx):
+    conn = ctx["conn"]
+    body = ctx["json"]()
+    period = body.get("period") if body.get("period") in ("daily", "weekly", "monthly") else None
+    site_id = body.get("site")
+    if site_id:
+        _site_required(conn, str(site_id))
+    rep = notify.generate_report(conn, period=period, site_id=(str(site_id) if site_id is not None else None),
+                                 send=bool(body.get("send")), with_ai=body.get("ai_summary"))
+    audit(conn, "report_generate", ctx["user"]["username"],
+          f"#{rep['id']} sent={bool(body.get('send'))} ok={sum(1 for d in rep['delivery'] if d.get('ok'))}")
+    conn.commit()
+    return rep
+
+
 @route("POST", r"/api/sites/([a-z0-9]{4,16})/clear")
 def api_clear_site(ctx):
     sid = ctx["match"][0]
@@ -1615,6 +2037,7 @@ def api_clear_site(ctx):
         raise ApiError(404, "站点不存在", "not_found")
     pv = conn.execute("DELETE FROM pageviews WHERE site_id=?", (sid,)).rowcount
     ev = conn.execute("DELETE FROM events WHERE site_id=?", (sid,)).rowcount
+    clear_site_diagnostics(conn, sid)
     audit(conn, "clear_site", ctx["user"]["username"], f"{sid} pv={pv} ev={ev}")
     conn.commit()
     return {"ok": True, "deleted_pageviews": pv, "deleted_events": ev}
@@ -1954,6 +2377,27 @@ def cmd_serve(args):
             time.sleep(3600)
 
     threading.Thread(target=_geo_backfill_loop, name="geo-backfill", daemon=True).start()
+
+    def _monitor_loop():
+        # alert rules + scheduled reports; SEO_MONITOR=0 turns both off
+        if os.environ.get("SEO_MONITOR", "1") == "0":
+            return
+        time.sleep(30)
+        while True:
+            try:
+                c = connect(db_path)
+                fired = notify.run_alerts(c)
+                for f in fired:
+                    print(f"alert: {f.get('title')}", flush=True)
+                rep = notify.run_scheduled_report(c)
+                if rep:
+                    print(f"report sent: {rep['title']}", flush=True)
+                c.close()
+            except Exception as exc:
+                print(f"monitor error: {exc}", flush=True)
+            time.sleep(300)
+
+    threading.Thread(target=_monitor_loop, name="monitor", daemon=True).start()
     httpd = AnalyticsServer((args.host, args.port), Handler, db_path)
     print(f"Lyb Analytics {VERSION} listening on http://{args.host}:{args.port} (db={db_path})", flush=True)
 
