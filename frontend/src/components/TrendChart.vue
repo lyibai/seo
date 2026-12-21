@@ -20,6 +20,8 @@ const props = defineProps({
   granularity: { type: String, default: 'day' },
   metric: { type: String, default: 'both' },
   height: { type: Number, default: 290 },
+  compare: { type: Array, default: () => [] },
+  compareLabel: { type: String, default: '上一周期' },
 })
 
 const el = ref(null)
@@ -84,6 +86,20 @@ function render() {
           },
     })
   }
+  const cmpKey = props.metric === 'uv' ? 'uv' : 'pv'
+  const hasCompare = props.compare && props.compare.length
+  if (hasCompare) {
+    series.push({
+      name: `${props.compareLabel} ${cmpKey === 'uv' ? 'UV' : 'PV'}`,
+      type: 'line',
+      data: props.data.map((_, i) => (props.compare[i] ? props.compare[i][cmpKey] : null)),
+      smooth: 0.35,
+      symbol: 'none',
+      lineStyle: { width: 1.6, color: c.muted, type: 'dashed', opacity: 0.8 },
+      itemStyle: { color: c.muted },
+      z: 1,
+    })
+  }
   chart.setOption(
     {
       color: c.series,
@@ -104,8 +120,17 @@ function render() {
           const title = props.granularity === 'hour'
             ? `${full.getFullYear()}-${pad(full.getMonth() + 1)}-${pad(full.getDate())} ${pad(full.getHours())}:00`
             : `${full.getFullYear()}-${pad(full.getMonth() + 1)}-${pad(full.getDate())}`
+          const cmp = hasCompare ? props.compare[params[0].dataIndex] : null
           const rows = params
-            .map((p) => `<div style="display:flex;justify-content:space-between;gap:18px;margin-top:4px"><span>${p.marker}${p.seriesName}</span><b>${Number(p.value).toLocaleString('zh-CN')}</b></div>`)
+            .map((p) => {
+              let label = p.seriesName
+              if (cmp && p.seriesIndex === series.length - 1) {
+                const d = new Date(cmp.t * 1000)
+                label += `（${props.granularity === 'hour' ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00` : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`}）`
+              }
+              const v = p.value === null || p.value === undefined ? '—' : Number(p.value).toLocaleString('zh-CN')
+              return `<div style="display:flex;justify-content:space-between;gap:18px;margin-top:4px"><span>${p.marker}${label}</span><b>${v}</b></div>`
+            })
             .join('')
           return `<div style="font-weight:600">${title}</div>${rows}`
         },
@@ -139,7 +164,7 @@ onMounted(() => {
   }
 })
 
-watch(() => [props.data, props.metric, props.granularity], () => {
+watch(() => [props.data, props.metric, props.granularity, props.compare], () => {
   if (isEmpty.value) return
   requestAnimationFrame(render)
 })

@@ -110,6 +110,11 @@ window.lybAnalytics.pageview();
 | `data-spa` | `true` | 自动监听 SPA 路由 |
 | `data-outbound` | `true` | 自动统计出站点击 |
 | `data-dnt` | `true` | 遵循 Do Not Track |
+| `data-perf` | `true` | 采集页面性能（Web Vitals：LCP / INP / CLS / FCP / TTFB），每个页面加载最多上报一次 |
+| `data-errors` | `true` | 采集本站脚本的 JS 报错、未处理的 Promise 异常和资源加载失败（每个页面最多 10 条） |
+| `data-404` | `true` | 页面标题含「404 / Not Found / 页面不存在」时记为 404；也可在 404 页调用 `lybAnalytics.notFound()`，或加 `<meta name="lyb-analytics" content="404">` |
+
+服务端日志接入（`scripts/log_shipper.py`）会把 HTTP 404 和 5xx 记录到「性能与错误」页，不计入浏览量。
 | `data-auto` | `true` | 自动上报首次页面浏览 |
 
 ## 5. 批量接入全部站点

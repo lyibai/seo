@@ -143,6 +143,45 @@
 
 统计接口新增：`regions / cities / isps / languages / screens / entry_pages / exit_pages / visitor_types / geo_coverage`；筛选参数新增 `region / city / isp / lang / source_type`。
 
+## 转化目标与漏斗（仅管理员）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/sites/{id}/goals?days=` | 目标转化（`sessions / visitors / rate / change / rate_change`）+ 漏斗定义列表 |
+| POST / PUT / DELETE | `/api/sites/{id}/goals[/{gid}]` | `{name, kind: page或event, match: exact/prefix/contains, value}`，每站点最多 50 个 |
+| POST / PUT / DELETE | `/api/sites/{id}/funnels[/{fid}]` | `{name, steps:[{kind, match, value, label}]}`，2–8 步，每站点最多 30 个 |
+| GET | `/api/sites/{id}/funnels/{fid}/report?days=` | 每步 `sessions / visitors / of_first / of_prev / drop / median_seconds` 与整体 `conversion` |
+| POST | `/api/sites/{id}/funnels/preview?days=` | 不保存，按传入步骤计算 |
+
+## 性能与错误（仅管理员）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/perf?site=&days=&device=` | Web Vitals 75 分位、评级分布、最慢页面、每日趋势、按设备 |
+| GET | `/api/errors?site=&days=&kind=` | `kind` 为空 = JS / Promise / 资源 / 5xx；`404` = 页面不存在；按指纹分组 |
+| GET | `/api/errors/samples?site=&fp=` | 某组错误最近 20 条明细 |
+
+采集：`POST /api/collect` 新增 `t:"perf"`（`pid, ttfb, fcp, lcp, inp, cls, load`）与 `t:"error"`（`k: js/promise/resource/404, m, src, ln, cn`）。机器人不记录；同一访客同一错误 1 分钟内只记一次；每站点每小时最多 5000 条；性能与错误数据最多保留 90 天。`/api/collect/batch` 的 hit 可带 `st`（HTTP 状态码），404 / 5xx 记为诊断数据而不计入浏览。
+
+`GET /api/stats` 新增 `compare=prev|yoy`，返回 `compare.timeseries`（与当前序列逐点对齐）；`yoy` 时 `prev / change` 改为去年同期。
+
+## 告警与报告（仅管理员）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/notify` | 通知渠道（地址/密钥脱敏）、SMTP（不含密码）、告警规则、报告设置 |
+| POST / PUT / DELETE | `/api/notify/channels[/{ch_id}]` | `{type: wecom/dingtalk/feishu/slack/webhook/email, name, url, secret, to, enabled}`；Webhook 必须是 https 公网地址 |
+| POST | `/api/notify/channels/{ch_id}/test` | 发送测试消息 |
+| PUT | `/api/notify/smtp` | `{host, port, security: ssl/starttls/none, user, password, from}` |
+| POST / PUT / DELETE | `/api/alerts[/{id}]` | `{kind: traffic_drop/traffic_spike/no_data/error_spike/slow_lcp, site_id, threshold, window_h, min_base, cooldown_h, channels, enabled}` |
+| POST | `/api/alerts/{id}/check` | 立即计算，不发送 |
+| GET | `/api/alerts/history` | 告警与恢复记录（含投递结果） |
+| PUT | `/api/reports/config` | `{enabled, period: daily/weekly/monthly, weekday, hour, tz, site, channels, ai_summary}` |
+| GET | `/api/reports`、`/api/reports/{id}` | 报告列表 / 内容 |
+| POST | `/api/reports/generate` | `{period, site, send, ai_summary}` 立即生成（`send:true` 时发送） |
+
+AI 助手新增只读工具：`get_goals / get_funnel / get_performance / get_errors`。
+
 ## 服务端日志批量采集
 
 `POST /api/collect/batch`（无需登录，同 `site token` 校验）：

@@ -90,8 +90,8 @@
 
       <!-- KPI -->
       <div v-if="stats" class="kpi-grid">
-        <KpiCard label="浏览量 PV" :value="fmtNum(stats.totals.pv)" :delta="stats.change.pv" :hint="`上一周期 ${fmtNum(stats.prev.pv)}`" />
-        <KpiCard label="访客 UV" :value="fmtNum(stats.totals.uv)" :delta="stats.change.uv" :hint="`上一周期 ${fmtNum(stats.prev.uv)}`" />
+        <KpiCard label="浏览量 PV" :value="fmtNum(stats.totals.pv)" :delta="stats.change.pv" :hint="`${compareLabel} ${fmtNum(stats.prev.pv)}`" />
+        <KpiCard label="访客 UV" :value="fmtNum(stats.totals.uv)" :delta="stats.change.uv" :hint="`${compareLabel} ${fmtNum(stats.prev.uv)}`" />
         <KpiCard label="会话数" :value="fmtNum(stats.totals.sessions)" :delta="stats.change.sessions" :hint="`人均 ${stats.totals.views_per_session} 页`" />
         <KpiCard label="平均停留" :value="fmtDuration(stats.totals.avg_duration)" :delta="stats.change.avg_duration" :hint="`跳失率 ${fmtPct(stats.totals.bounce_rate)}`" />
         <KpiCard label="独立 IP" :value="fmtNum(stats.totals.unique_ips)" :delta="stats.change.unique_ips" :hint="`新访客 ${fmtNum(stats.totals.new_visitors)}`" />
@@ -106,13 +106,26 @@
         <div class="col-8">
           <DataCard title="访问趋势" :subtitle="`${stats.range.granularity === 'hour' ? '按小时' : '按天'}统计 · ${stats.range.tz}`">
             <template #actions>
+              <div class="trend-actions">
+              <div class="seg" title="与哪个时间段对比（虚线）">
+                <button :class="{ on: compareMode === 'prev' }" @click="compareMode = 'prev'">对比上期</button>
+                <button :class="{ on: compareMode === 'yoy' }" @click="compareMode = 'yoy'">同比去年</button>
+                <button :class="{ on: compareMode === 'none' }" @click="compareMode = 'none'">不对比</button>
+              </div>
               <div class="seg">
                 <button :class="{ on: metric === 'both' }" @click="metric = 'both'">PV / UV</button>
                 <button :class="{ on: metric === 'pv' }" @click="metric = 'pv'">PV</button>
                 <button :class="{ on: metric === 'uv' }" @click="metric = 'uv'">UV</button>
               </div>
+              </div>
             </template>
-            <TrendChart :data="stats.timeseries" :granularity="stats.range.granularity" :metric="metric" />
+            <TrendChart
+              :data="stats.timeseries"
+              :granularity="stats.range.granularity"
+              :metric="metric"
+              :compare="compareMode !== 'none' && stats.compare ? stats.compare.timeseries : []"
+              :compare-label="compareLabel"
+            />
           </DataCard>
         </div>
         <div class="col-4">
@@ -203,19 +216,34 @@
         </div>
       </div>
 
-      <!-- province / city / isp -->
+      <!-- visitor map + provinces -->
       <div v-if="stats" class="grid grid-12 section">
+        <div class="col-8">
+          <DataCard title="访客地图" :subtitle="coverageText">
+            <GeoMap
+              :regions="stats.regions"
+              :countries="stats.countries"
+              :selected="filters.region ? shortRegion(filters.region) : ''"
+              @region="(r) => applyFilter('region', r)"
+              @country="(c) => applyFilter('country', c)"
+            />
+          </DataCard>
+        </div>
         <div class="col-4">
           <DataCard title="省份 / 州" subtitle="按访问量排序，点击可筛选">
             <BarList :items="regionItems" clickable empty-text="暂无省份数据" @select="(it) => applyFilter('region', it.key)" />
           </DataCard>
         </div>
-        <div class="col-4">
+      </div>
+
+      <!-- city / isp -->
+      <div v-if="stats" class="grid grid-12 section">
+        <div class="col-6">
           <DataCard title="城市" subtitle="IP 归属地城市">
             <BarList :items="cityItems" clickable empty-text="暂无城市数据" @select="(it) => applyFilter('city', it.key)" />
           </DataCard>
         </div>
-        <div class="col-4">
+        <div class="col-6">
           <DataCard title="运营商 / 网络" subtitle="电信、联通、移动、云厂商等">
             <BarList :items="ispItems" clickable empty-text="暂无运营商数据" @select="(it) => applyFilter('isp', it.key)" />
           </DataCard>
@@ -380,11 +408,12 @@ import DonutChart from '../components/DonutChart.vue'
 import BarList from '../components/BarList.vue'
 import SiteModal from '../components/SiteModal.vue'
 import SnippetModal from '../components/SnippetModal.vue'
+import GeoMap from '../components/GeoMap.vue'
 import { api } from '../api'
 import { loadSites, state } from '../store'
 import {
   browserTimezone, channelLabel, countryName, dateInputValue, deltaClass, deltaText, deviceLabel,
-  flagEmoji, fmtDuration, fmtNum, fmtPct, geoLabel, langLabel, rangeParams, relativeTime, SOURCE_TYPE_LABELS,
+  flagEmoji, fmtDuration, fmtNum, fmtPct, geoLabel, langLabel, rangeParams, relativeTime, shortRegion, SOURCE_TYPE_LABELS,
 } from '../utils'
 
 const route = useRoute()
@@ -413,6 +442,8 @@ const customFrom = ref('')
 const customTo = ref('')
 const todayStr = dateInputValue()
 const metric = ref('both')
+const compareMode = ref(localStorage.getItem('lyb_compare_mode') || 'prev')
+const compareLabel = computed(() => (compareMode.value === 'yoy' ? '去年同期' : '上一周期'))
 const stats = ref(null)
 const loading = ref(false)
 const error = ref('')
@@ -569,6 +600,7 @@ async function load(quiet = false) {
     const params = {
       site: siteId.value,
       ...rangeParams(preset.value, customFrom.value, customTo.value),
+      compare: compareMode.value === 'none' ? 'prev' : compareMode.value,
       ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)),
     }
     const data = await api.get('/api/stats', params)
@@ -593,6 +625,11 @@ watch([preset, customFrom, customTo], () => {
   load(false)
 })
 watch(filters, () => load(false), { deep: true })
+watch(compareMode, (v, old) => {
+  localStorage.setItem('lyb_compare_mode', v)
+  // "none" only hides the dashed line; prev <-> yoy needs new numbers
+  if (v !== 'none' && (old === 'none' ? (stats.value?.compare?.mode !== v) : true)) load(true)
+})
 
 onMounted(async () => {
   await ensureSites()

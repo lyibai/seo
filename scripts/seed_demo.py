@@ -140,9 +140,62 @@ def main():
                     (f"bot{rng.randrange(10 ** 15):015d}", site["id"], day_start - rng.randrange(0, 86400), "botvisitor", "botsession", "/",
                      "Direct", "desktop", "Other", "Other", "198.51.100.7", "Googlebot/2.1", "direct"),
                 )
+    seed_diagnostics(conn, sites, rng, now, args.days)
     conn.commit()
     conn.close()
     print(f"demo database ready: {args.db} (admin / {args.password})")
+
+
+def seed_diagnostics(conn, sites, rng, now, days):
+    """Web Vitals samples, JS errors / 404s, goals and a funnel for the first site (demo only)."""
+    import hashlib
+    import json as _json
+    devices = ["desktop", "mobile", "tablet"]
+    for site in sites:
+        pvs = conn.execute("SELECT id, ts, path, device, browser, country FROM pageviews WHERE site_id=? AND is_bot=0 "
+                           "ORDER BY ts DESC LIMIT 4000", (site["id"],)).fetchall()
+        for r in pvs:
+            if rng.random() > 0.35:
+                continue
+            slow = 1.8 if r["path"].startswith("/blog/") else 1.0
+            mob = 1.5 if r["device"] == "mobile" else 1.0
+            lcp = int(rng.lognormvariate(7.45, 0.45) * slow * mob)
+            conn.execute(
+                "INSERT INTO perf(site_id,ts,pv_id,path,ttfb,fcp,lcp,inp,cls,load_ms,device,browser,country) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (site["id"], r["ts"] + 20, r["id"], r["path"], int(rng.lognormvariate(5.6, 0.5)), int(lcp * 0.6), lcp,
+                 int(rng.lognormvariate(4.6, 0.6)) if rng.random() < 0.7 else None, int(rng.expovariate(1 / 60)),
+                 int(lcp * 1.3), r["device"], r["browser"], r["country"]))
+        errs = [("js", "TypeError: Cannot read properties of undefined (reading 'length')", "/assets/app.js", 214),
+                ("js", "ReferenceError: gtag is not defined", "/blog", 1),
+                ("resource", "img 加载失败", "https://cdn.example.com/cover.webp", 0),
+                ("promise", "Failed to fetch", "", 0)]
+        for _ in range(int(60 * (1 if site is sites[0] else 0.3))):
+            kind, msg, src, line = rng.choices(errs, weights=[6, 3, 2, 2])[0]
+            ts = now - rng.randrange(0, days * 86400)
+            path = rng.choice(PAGES)
+            fp = hashlib.sha1(f"{kind}|{msg}|{src}|{line}".encode()).hexdigest()[:16]
+            conn.execute(
+                "INSERT INTO errors(site_id,ts,kind,path,message,source,line,col,fp,referrer,browser,os,device,visitor_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (site["id"], ts, kind, path, msg, src, line, 12 if line else 0, fp, "", rng.choice(["Chrome", "Safari", "Edge"]),
+                 rng.choice(["Windows", "macOS", "iOS", "Android"]), rng.choice(devices), f"v{rng.randrange(400)}"))
+        for _ in range(int(25 * (1 if site is sites[0] else 0.3))):
+            path = rng.choice(["/blog/old-post", "/wp-login.php", "/docs/v1", "/favicon.png"])
+            fp = hashlib.sha1(f"404|{path}".encode()).hexdigest()[:16]
+            conn.execute(
+                "INSERT INTO errors(site_id,ts,kind,path,message,source,fp,referrer,browser,os,device,visitor_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (site["id"], now - rng.randrange(0, days * 86400), "404", path, "404 Not Found", "", fp,
+                 rng.choice(["https://www.google.com/", "", "https://old.example.org/links"]), "Chrome", "Windows", "desktop",
+                 f"v{rng.randrange(400)}"))
+    first = sites[0]["id"]
+    for name, kind, match, value in (("完成注册", "event", "exact", "signup"), ("阅读博客文章", "page", "prefix", "/blog/"),
+                                     ("查看价格", "page", "exact", "/pricing")):
+        conn.execute("INSERT INTO goals(site_id,name,kind,match,value,created_at) VALUES(?,?,?,?,?,?)",
+                     (first, name, kind, match, value, now))
+    steps = [{"kind": "page", "match": "exact", "value": "/", "label": "首页"},
+             {"kind": "page", "match": "prefix", "value": "/blog", "label": "博客"},
+             {"kind": "event", "match": "exact", "value": "signup", "label": "注册"}]
+    conn.execute("INSERT INTO funnels(site_id,name,steps,created_at) VALUES(?,?,?,?)",
+                 (first, "博客 → 注册", _json.dumps(steps, ensure_ascii=False), now))
 
 
 if __name__ == "__main__":

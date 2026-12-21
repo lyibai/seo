@@ -97,6 +97,9 @@ echo "30 3 * * * root /bin/bash /opt/seo-analytics/deploy/backup.sh >> /var/log/
 | `SEO_GEO_AUTO_DOWNLOAD` | `1` | 设为 `0` 时不自动下载离线库（离线环境可手动放置 `ip2region_v4.xdb` / `ip2region_v6.xdb`） |
 | `IP2REGION_V4_DB` / `IP2REGION_V6_DB` | 空 | 指定已有 xdb 文件路径（可选） |
 | `GEOIP_DB` | 空 | 可选 `GeoLite2-City.mmdb` 绝对路径 |
+| `SEO_MONITOR` | `1` | 后台告警检查与定期报告（每 5 分钟）；设为 `0` 关闭 |
+
+告警和报告需要服务器能访问通知渠道：企业微信 `qyapi.weixin.qq.com`、钉钉 `oapi.dingtalk.com`、飞书 `open.feishu.cn`，或你的 SMTP 服务器（465 / 587 端口）。Webhook 只允许 https 公网地址。
 
 IP 归属地：`install.sh` / `update.sh` 会在重启前预下载离线库并补全历史数据（失败不影响部署，服务启动后会在后台重试）。也可手动执行：
 

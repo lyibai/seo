@@ -420,6 +420,14 @@ TOOLS = {
     "search_visits": ("查询访问明细（可按路径、IP、来源、浏览器、地区、运营商等关键字过滤），支持 offset 翻页，返回 total 与 has_more。",
                       {"site": dict(S), "days": I, "q": dict(S, description="搜索关键字"), "bot": dict(S, description="human|bot|all，默认 human"), "limit": I,
                        "offset": dict(I, description="跳过前 N 条，用于翻页")}, []),
+    "get_goals": ("获取某个站点的转化目标及转化情况（转化会话数、转化率、与上一周期对比），并列出已配置的漏斗（id、名称、步骤）。",
+                  {"site": dict(S, description="站点 ID（必填）"), "days": I}, ["site"]),
+    "get_funnel": ("计算某个漏斗每一步的到达会话数、相对第一步/上一步的转化率和流失数。",
+                   {"site": dict(S), "funnel_id": dict(I, description="漏斗 id，来自 get_goals"), "days": I}, ["site", "funnel_id"]),
+    "get_performance": ("获取页面性能（Web Vitals）：LCP / INP / CLS / FCP / TTFB 的 p75 值与评级、加载最慢的页面、按设备拆分。",
+                        {"site": dict(S), "days": I, "device": dict(S, description="desktop|mobile|tablet，可空")}, []),
+    "get_errors": ("获取前端报错与 404 页面：按错误分组的次数、影响访客数、出错页面数、最近出现时间。",
+                   {"site": dict(S), "days": I, "kind": dict(S, description="留空=JS/资源/服务端错误；404=页面不存在")}, []),
     "compare_sites": ("跨站点对比：每个站点在指定天数内的 PV、UV、会话、跳出率、平均停留及 PV 环比。",
                       {"days": I}, []),
 }
@@ -623,6 +631,41 @@ def run_tool(conn, name, args):
                                                   "device", "browser", "os", "is_bot", "visitor_id")})
         return {"site": (site or {}).get("name", "all"), "days": days, "total": data["total"],
                 "offset": offset, "has_more": offset + len(items) < data["total"], "items": items}
+
+    if name in ("get_goals", "get_funnel", "get_performance", "get_errors"):
+        import insights
+        from stats import resolve_range
+        days = max(1, min(90, _to_int(args.get("days"), 7)))
+        rng = resolve_range({"days": str(days)}, site)
+        sid = site["id"] if site else None
+        if name == "get_performance":
+            dev = str(args.get("device") or "")
+            rep = insights.perf_report(conn, sid, rng["start"], rng["end"], rng["tz"],
+                                       dev if dev in ("desktop", "mobile", "tablet") else "")
+            return {"site": (site or {}).get("name", "all"), "days": days, "samples": rep["samples"],
+                    "metrics": rep["metrics"], "slow_pages": rep["slow_pages"][:10], "by_device": rep["by_device"],
+                    "note": "LCP/INP/FCP/TTFB 单位毫秒；CLS 已乘以 1000"}
+        if name == "get_errors":
+            kind = str(args.get("kind") or "")
+            rep = insights.errors_report(conn, sid, rng["start"], rng["end"], rng["tz"], kind, 20)
+            groups = [{k: g.get(k) for k in ("kind", "message", "source", "line", "count", "visitors", "pages",
+                                             "last_seen", "sample_path")} for g in rep["groups"]]
+            return {"site": (site or {}).get("name", "all"), "days": days, "total": rep["total"],
+                    "per_1k_pv": rep["per_1k_pv"], "groups": groups}
+        if not site:
+            return {"error": "转化目标和漏斗需要指定站点 ID"}
+        if name == "get_goals":
+            rep = insights.goal_report(conn, sid, rng, {"bot": "human"})
+            rep["funnels"] = [{"id": f["id"], "name": f["name"], "steps": f["steps"]}
+                              for f in insights.list_funnels(conn, sid)]
+            return {"site": site["name"], "days": days, **rep}
+        row = conn.execute("SELECT * FROM funnels WHERE id=? AND site_id=?",
+                           (_to_int(args.get("funnel_id"), 0), sid)).fetchone()
+        if not row:
+            return {"error": "漏斗不存在，可先调用 get_goals 查看漏斗 id"}
+        import json as _json
+        rep = insights.funnel_report(conn, sid, _json.loads(row["steps"] or "[]"), rng["start"], rng["end"], {"bot": "human"})
+        return {"site": site["name"], "days": days, "funnel": row["name"], **rep}
 
     return {"error": "unknown_tool"}
 

@@ -301,3 +301,31 @@ export function renderMarkdown(src) {
   closeList()
   return out.join('')
 }
+
+export function shortRegion(name) {
+  return String(name || '')
+    .replace(/(特别行政区|维吾尔自治区|壮族自治区|回族自治区|自治区|省|市)$/u, '')
+    .trim()
+}
+
+export function fmtMs(ms) {
+  if (ms === null || ms === undefined) return '—'
+  if (ms >= 1000) return (ms / 1000).toFixed(2) + ' 秒'
+  return Math.round(ms) + ' 毫秒'
+}
+
+export const VITAL_LABELS = {
+  lcp: { name: 'LCP', title: '最大内容绘制', desc: '主要内容显示出来的时间' },
+  inp: { name: 'INP', title: '交互响应', desc: '点击、输入后页面响应的延迟' },
+  cls: { name: 'CLS', title: '布局偏移', desc: '页面元素意外跳动的程度' },
+  fcp: { name: 'FCP', title: '首次内容绘制', desc: '第一个文字或图片出现的时间' },
+  ttfb: { name: 'TTFB', title: '首字节时间', desc: '服务器开始返回内容的时间' },
+}
+
+export function fmtVital(metric, v) {
+  if (v === null || v === undefined) return '—'
+  if (metric === 'cls') return (v / 1000).toFixed(3)
+  return fmtMs(v)
+}
+
+export const RATING_LABELS = { good: '良好', needs: '待改进', poor: '较差' }

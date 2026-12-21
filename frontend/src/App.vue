@@ -108,7 +108,10 @@ const NAV = [
   { group: '分析', to: '/', label: '总览', icon: 'overview', tab: true, match: ['overview', 'site-detail'] },
   { group: '分析', to: '/sites', label: '站点管理', short: '站点', icon: 'sites', tab: true, count: true, match: ['sites'] },
   { group: '分析', to: '/visits', label: '访问明细', short: '明细', icon: 'visits', tab: true, match: ['visits'] },
+  { group: '分析', to: '/goals', label: '转化分析', icon: 'target', tab: false, match: ['goals'] },
+  { group: '分析', to: '/performance', label: '性能与错误', icon: 'gauge', tab: false, match: ['performance'] },
   { group: '分析', to: '/assistant', label: 'AI 助手', short: 'AI 助手', icon: 'sparkle', tab: true, match: ['assistant'] },
+  { group: '配置', to: '/alerts', label: '告警与报告', icon: 'bell', tab: false, match: ['alerts'] },
   { group: '配置', to: '/onboarding', label: '接入指南', icon: 'guide', tab: false, match: ['onboarding'] },
   { group: '配置', to: '/settings', label: '设置', icon: 'settings', tab: true, match: ['settings'] },
 ]

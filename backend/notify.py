@@ -603,8 +603,8 @@ def period_range(period, tz_name, now=None):
     return start, end, key, label
 
 
-def _fmt_dur(ms):
-    s = int((ms or 0) / 1000)
+def _fmt_dur(sec):
+    s = int(round(sec or 0))
     return f"{s // 60}分{s % 60:02d}秒" if s >= 60 else f"{s}秒"
 
 

@@ -452,12 +452,12 @@ def perf_report(conn, site_id, start, end, tz_name="UTC", device=""):
     tz = resolve_tz(tz_name)
     days = {}
     for r in rows:
-        d = days.setdefault(_day_key(r["ts"], tz), {"lcp": [], "inp": [], "cls": []})
-        for m in ("lcp", "inp", "cls"):
+        d = days.setdefault(_day_key(r["ts"], tz), {"lcp": [], "inp": [], "cls": [], "fcp": []})
+        for m in ("lcp", "inp", "cls", "fcp"):
             if r[m] is not None:
                 d[m].append(r[m])
     trend = [{"day": k, "lcp": _percentile(v["lcp"]), "inp": _percentile(v["inp"]), "cls": _percentile(v["cls"]),
-              "samples": len(v["lcp"])} for k, v in sorted(days.items())]
+              "fcp": _percentile(v["fcp"]), "samples": len(v["lcp"])} for k, v in sorted(days.items())]
     devices = {}
     for r in rows:
         if r["lcp"] is not None:

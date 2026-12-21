@@ -91,7 +91,11 @@ window.lybAnalytics.pageview()
 // 可选脚本属性
 // data-spa="false"       关闭 SPA 自动监听
 // data-outbound="false"  关闭出站链接 outbound_click 事件
-// data-dnt="false"       不遵循 Do Not Track</div>
+// data-dnt="false"       不遵循 Do Not Track
+// data-perf="false"      不采集页面性能（Web Vitals）
+// data-errors="false"    不采集前端报错
+// data-404="false"       不自动识别 404 页面
+lybAnalytics.notFound()   // 在自定义 404 页里手动标记</div>
         </DataCard>
       </div>
       <div class="col-6">
