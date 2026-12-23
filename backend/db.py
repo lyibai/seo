@@ -6,7 +6,7 @@ import sqlite3
 import string
 import time
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS users (
     totp_enabled  INTEGER NOT NULL DEFAULT 0,
     failed_logins INTEGER NOT NULL DEFAULT 0,
     locked_until  INTEGER NOT NULL DEFAULT 0,
-    last_login    INTEGER
+    last_login    INTEGER,
+    totp_last_counter INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -277,6 +278,7 @@ MIGRATIONS = {
         ("failed_logins", "INTEGER NOT NULL DEFAULT 0"),
         ("locked_until", "INTEGER NOT NULL DEFAULT 0"),
         ("last_login", "INTEGER"),
+        ("totp_last_counter", "INTEGER NOT NULL DEFAULT 0"),
     ],
     "sessions": [
         ("mfa_ok", "INTEGER NOT NULL DEFAULT 1"),

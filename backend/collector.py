@@ -44,15 +44,56 @@ def get_header(headers, name, default=""):
     return v if v is not None else default
 
 
+TRUSTED_PROXY_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def _is_trusted_proxy(peer):
+    try:
+        addr = ipaddress.ip_address((peer or "").strip())
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in TRUSTED_PROXY_NETS)
+
+
+def _valid_ip(value):
+    value = (value or "").strip().strip("[]")
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return ""
+
+
 def client_ip(headers, remote_addr=""):
-    for name in ("cf-connecting-ip", "true-client-ip", "x-real-ip", "x-client-ip"):
-        v = (get_header(headers, name) or "").strip()
-        if v:
-            return v.split(",")[0].strip()
+    """Resolve the real client address without trusting spoofable headers.
+
+    Forwarding headers are honoured only when the direct peer is our own
+    reverse proxy (loopback / private network). X-Real-IP, which nginx
+    overwrites with ``$remote_addr``, wins; for X-Forwarded-For the last hop
+    (appended by our proxy) is used, so a client-supplied prefix is ignored.
+    CF-Connecting-IP / True-Client-IP are honoured only when the operator
+    sets SEO_TRUST_CDN_HEADERS=1 (site served through Cloudflare or a CDN).
+    """
+    peer = (remote_addr or "").strip()
+    if not _is_trusted_proxy(peer):
+        return peer
+    if os.environ.get("SEO_TRUST_CDN_HEADERS") == "1":
+        for name in ("cf-connecting-ip", "true-client-ip"):
+            v = _valid_ip(get_header(headers, name))
+            if v:
+                return v
+    v = _valid_ip(get_header(headers, "x-real-ip"))
+    if v:
+        return v
     xff = (get_header(headers, "x-forwarded-for") or "").strip()
     if xff:
-        return xff.split(",")[0].strip()
-    return (remote_addr or "").strip()
+        v = _valid_ip(xff.split(",")[-1])
+        if v:
+            return v
+    return peer
 
 
 def is_public_ip(ip):

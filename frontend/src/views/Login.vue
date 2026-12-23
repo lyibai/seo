@@ -125,6 +125,10 @@ async function verifyWithPasskey() {
     await finishLogin(d)
   } catch (e) {
     error.value = e.message || '通行密钥验证失败'
+    if (e.code === 'too_many_attempts' || e.code === 'unauthorized') {
+      step.value = 'credentials'
+      code.value = ''
+    }
   } finally {
     pkLoading.value = false
   }
@@ -143,6 +147,11 @@ async function submit() {
       await finishLogin(d)
     } catch (e) {
       error.value = e.message || '验证失败'
+      // pending session expired or locked after too many wrong codes: start over
+      if (e.code === 'too_many_attempts' || e.code === 'unauthorized') {
+        step.value = 'credentials'
+        code.value = ''
+      }
     } finally {
       loading.value = false
     }

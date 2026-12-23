@@ -109,6 +109,18 @@
 
 密码哈希为 PBKDF2-SHA256（210000 轮），连续 5 次失败锁定 15 分钟；会话 Cookie `seo_session` 为 HttpOnly + SameSite=Lax + Secure(HTTPS)。
 
+登录安全加固：
+
+- **两步验证防爆破**：等待两步验证的半登录会话只保留 10 分钟；同一账号 15 分钟内输错 5 次动态码/通行密钥即作废该会话（`429 too_many_attempts`），需重新输入密码。
+- **动态码防重放**：同一 TOTP 时间片只能用一次（`users.totp_last_counter`），登录、关闭两步验证、重新生成恢复码和 AI 确认均适用。
+- **会话轮换**：通过两步验证后作废原会话、签发新 Token；改密码会注销全部会话；开启/关闭两步验证、删除通行密钥会注销其它设备。
+- **防账号探测**：不存在的用户名同样执行一次 PBKDF2；账号被锁定与按频率限流返回相同的 `429 rate_limited`。
+- **会话内二次校验限次**：改密码的当前密码、关闭两步验证/重新生成恢复码的动态码，15 分钟内错 5 次即 `429`。
+- **已开启两步验证时**，`mfa/enable` 拒绝覆盖（`mfa_already_enabled`），必须先用当前动态码关闭。
+- **无密码通行密钥登录**要求设备完成用户验证（指纹/面容/PIN，UV 标志）；作为第二因素时只需在场确认。
+- **`/api/auth/*` 写操作**也校验 `Origin`，防登录 CSRF。
+- **客户端 IP**：只有直连来源是本机/内网反向代理时才采信 `X-Real-IP` / `X-Forwarded-For`（取最后一跳）；`CF-Connecting-IP` / `True-Client-IP` 仅在设置 `SEO_TRUST_CDN_HEADERS=1`（站点经 Cloudflare 等 CDN 回源）时采信，防止伪造请求头绕过按 IP 限流、污染审计和访客 IP。
+
 通行密钥（Passkey / WebAuthn）基于纯标准库实现（`backend/webauthn.py`）：CBOR 解析、COSE 公钥解析、ES256（P-256 ECDSA）与 RS256 验签、一次性 challenge（5 分钟过期）。注册/登录均校验 `clientDataJSON` 的类型、challenge、origin 与 `rpIdHash`，断言校验签名并检查签名计数器；仅支持 `webauthn.create` / `webauthn.get`，不信任证明链（attestation 仅用于自证）。RP ID 默认取请求 Host（可用 `SEO_RP_ID`、`SEO_ORIGIN` 覆盖）。
 
 ## AI 助手（仅管理员）

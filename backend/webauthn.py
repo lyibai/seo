@@ -413,7 +413,8 @@ def verify_registration(credential, expected_origin, expected_rp_id, expected_ch
     }
 
 
-def verify_assertion(credential, expected_origin, expected_rp_id, passkey, expected_challenge=None):
+def verify_assertion(credential, expected_origin, expected_rp_id, passkey, expected_challenge=None,
+                     require_uv=False):
     """Validate a ``webauthn.get`` assertion against a stored passkey row."""
     if not isinstance(credential, dict):
         raise ValueError("通行密钥数据格式不正确")
@@ -430,6 +431,8 @@ def verify_assertion(credential, expected_origin, expected_rp_id, passkey, expec
         raise ValueError("通行密钥与当前站点不匹配")
     if not (auth["flags"] & 0x01):
         raise ValueError("通行密钥未完成用户验证")
+    if require_uv and not (auth["flags"] & 0x04):
+        raise ValueError("请在设备上完成指纹、面容或 PIN 验证后再试")
     message = auth_raw + hashlib.sha256(b64u_decode(resp.get("clientDataJSON") or "")).digest()
     if not verify_signature(passkey["public_key"], passkey["alg"], message, signature):
         raise ValueError("通行密钥签名校验失败")

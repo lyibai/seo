@@ -34,6 +34,8 @@ from auth import (  # noqa: E402
     RateLimiter,
     SESSION_COOKIE,
     SESSION_TTL,
+    PENDING_SESSION_TTL,
+    LOCK_FAILURES,
     create_session,
     delete_session,
     ensure_admin,
@@ -44,12 +46,14 @@ from auth import (  # noqa: E402
     hash_password,
     password_ok,
     purge_expired_sessions,
-    set_session_mfa,
+    upgrade_session,
+    revoke_other_sessions,
+    consume_totp,
+    totp_match,
     totp_uri,
     use_recovery_code,
     verify_credentials,
     verify_password,
-    verify_totp,
 )
 from collector import (  # noqa: E402
     GeoResolver,
@@ -94,7 +98,8 @@ ALLOW_ANY_ORIGIN = os.environ.get("SEO_ALLOW_ANY_ORIGIN", "") in ("1", "true", "
 login_limiter = LoginLimiter()
 collect_limiter = RateLimiter(rate=240, burst=80)
 batch_limiter = RateLimiter(rate=6000, burst=2000)
-login_limiter_user = LoginLimiter(max_failures=20, window=900)
+# Per-username limit mirrors the DB lockout, so unknown usernames behave the same as real ones.
+login_limiter_user = LoginLimiter(max_failures=LOCK_FAILURES, window=900)
 
 
 class AttemptLimiter:
@@ -126,6 +131,20 @@ class AttemptLimiter:
 
 
 ai_confirm_limiter = AttemptLimiter()
+# Second-factor attempts during login (per user): 5 failures in 15 minutes
+# kill the pending session and force a fresh password login.
+mfa_login_limiter = AttemptLimiter(5, 900)
+# Re-verification inside a signed-in session (current password, TOTP/recovery
+# code for disabling MFA or regenerating codes): 5 failures in 15 minutes.
+sensitive_limiter = AttemptLimiter(5, 900)
+
+
+def _session_token(ctx):
+    return auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+
+
+def _user_agent(ctx):
+    return ctx["headers"].get("User-Agent", "") or ""
 
 _geo = None
 
@@ -209,19 +228,24 @@ def api_login(ctx):
     if row is None:
         login_limiter.fail(ip)
         login_limiter_user.fail(username)
-        if err == "locked":
-            raise ApiError(429, "账号已被临时锁定，请 15 分钟后再试", "account_locked")
-        audit(conn, "login_failed", username, ip)
+        audit(conn, "login_locked" if err == "locked" else "login_failed", username, ip)
         conn.commit()
+        if err == "locked":
+            # Same answer as the generic limiter, so a locked account cannot be
+            # told apart from a username that does not exist.
+            raise ApiError(429, "尝试过于频繁，请 15 分钟后再试", "rate_limited")
         raise ApiError(401, "用户名或密码错误", "invalid_credentials")
     login_limiter.reset(ip)
     login_limiter_user.reset(username)
     purge_expired_sessions(conn)
     mfa = bool(row["totp_enabled"])
-    token = create_session(conn, row["id"], ip, ctx["headers"].get("User-Agent", ""), mfa_ok=0 if mfa else 1)
-    audit(conn, "login", username, ip)
+    old = _session_token(ctx)
+    if old:
+        delete_session(conn, old)
+    token = create_session(conn, row["id"], ip, _user_agent(ctx), mfa_ok=0 if mfa else 1)
+    audit(conn, "login_password_ok" if mfa else "login", username, ip)
     conn.commit()
-    ctx["set_cookie"] = make_cookie(token, ctx["is_https"], SESSION_TTL)
+    ctx["set_cookie"] = make_cookie(token, ctx["is_https"], PENDING_SESSION_TTL if mfa else SESSION_TTL)
     if mfa:
         return {"mfa_required": True}
     return {"user": {"id": row["id"], "username": row["username"]}}
@@ -231,32 +255,53 @@ def api_login(ctx):
 def api_mfa_verify(ctx):
     body = ctx["json"]()
     conn = ctx["conn"]
-    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    token = _session_token(ctx)
     sess = get_session(conn, token)
     if not sess:
-        raise ApiError(401, "请先登录", "unauthorized")
+        raise ApiError(401, "登录已超时，请重新输入密码", "unauthorized")
     if sess["mfa_ok"]:
         return {"user": sess["user"]}
     uid = sess["user"]["id"]
+    _mfa_guard(ctx, conn, token, uid)
     row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     code = str(body.get("code") or "").strip()
-    if not verify_totp(row["totp_secret"], code):
-        if use_recovery_code(conn, uid, code):
+    if not consume_totp(conn, row, code):
+        if code and use_recovery_code(conn, uid, code):
             audit(conn, "mfa_recovery_used", row["username"], ctx["ip"])
             conn.commit()
         else:
+            _mfa_failed(ctx, conn, token, uid, row["username"], "totp")
             raise ApiError(401, "验证码不正确或已过期", "bad_code")
-    set_session_mfa(conn, token)
+    mfa_login_limiter.reset(uid)
+    new_token = upgrade_session(conn, token, uid, ctx["ip"], _user_agent(ctx))
     audit(conn, "mfa_verified", row["username"], ctx["ip"])
     conn.commit()
+    ctx["set_cookie"] = make_cookie(new_token, ctx["is_https"], SESSION_TTL)
     return {"user": sess["user"]}
+
+
+def _mfa_guard(ctx, conn, token, uid):
+    if not mfa_login_limiter.allow(uid) or login_limiter.blocked(ctx["ip"]):
+        delete_session(conn, token)
+        ctx["set_cookie"] = make_cookie("", ctx["is_https"], 0)
+        raise ApiError(429, "验证失败次数过多，请 15 分钟后重新登录", "too_many_attempts")
+
+
+def _mfa_failed(ctx, conn, token, uid, username, method):
+    mfa_login_limiter.fail(uid)
+    login_limiter.fail(ctx["ip"])
+    audit(conn, "mfa_failed", username, f"method={method} ip={ctx['ip']}")
+    conn.commit()
+    if not mfa_login_limiter.allow(uid):
+        delete_session(conn, token)
+        ctx["set_cookie"] = make_cookie("", ctx["is_https"], 0)
+        raise ApiError(429, "验证失败次数过多，请 15 分钟后重新登录", "too_many_attempts")
 
 
 @route("POST", r"/api/auth/logout", False)
 def api_logout(ctx):
     conn = ctx["conn"]
-    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
-    delete_session(conn, token)
+    delete_session(conn, _session_token(ctx))
     ctx["set_cookie"] = make_cookie("", ctx["is_https"], 0)
     return {"ok": True}
 
@@ -272,8 +317,10 @@ def api_change_password(ctx):
             raise ApiError(400, "新密码不能是纯数字或纯字母，请混合字母与数字", "weak_password")
         raise ApiError(400, "新密码至少 8 位", "weak_password")
     conn = ctx["conn"]
+    _sensitive_guard(ctx)
     row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
     if not row or not verify_password(current, row["password_hash"]):
+        _sensitive_failed(ctx, "change_password")
         raise ApiError(400, "当前密码不正确", "invalid_password")
     if new == current:
         raise ApiError(400, "新密码不能与当前密码相同", "same_password")
@@ -284,9 +331,23 @@ def api_change_password(ctx):
     # invalidate other sessions
     conn.execute("DELETE FROM sessions WHERE user_id=?", (row["id"],))
     conn.commit()
-    audit(conn, "change_password", ctx["user"]["username"])
+    audit(conn, "change_password", ctx["user"]["username"], ctx["ip"])
     conn.commit()
+    sensitive_limiter.reset(ctx["user"]["id"])
+    ctx["set_cookie"] = make_cookie("", ctx["is_https"], 0)
     return {"ok": True, "reauth": True}
+
+
+def _sensitive_guard(ctx):
+    if not sensitive_limiter.allow(ctx["user"]["id"]):
+        raise ApiError(429, "验证失败次数过多，请 15 分钟后再试", "too_many_attempts")
+
+
+def _sensitive_failed(ctx, action):
+    sensitive_limiter.fail(ctx["user"]["id"])
+    conn = ctx["conn"]
+    audit(conn, "reverify_failed", ctx["user"]["username"], f"action={action} ip={ctx['ip']}")
+    conn.commit()
 
 
 @route("POST", r"/api/auth/mfa/setup")
@@ -300,15 +361,24 @@ def api_mfa_setup(ctx):
 @route("POST", r"/api/auth/mfa/enable")
 def api_mfa_enable(ctx):
     body = ctx["json"]()
-    secret = str(body.get("secret") or "").strip()
+    secret = str(body.get("secret") or "").strip().upper()
     code = str(body.get("code") or "").strip()
-    if not secret or not verify_totp(secret, code):
-        raise ApiError(400, "验证码不正确", "bad_code")
     conn = ctx["conn"]
-    conn.execute("UPDATE users SET totp_secret=?, totp_enabled=1, updated_at=? WHERE id=?",
-                 (secret, now_ts(), ctx["user"]["id"]))
+    cur = conn.execute("SELECT totp_enabled FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
+    if cur and cur["totp_enabled"]:
+        # Replacing an active authenticator must go through "disable" first,
+        # which asks for the current code.
+        raise ApiError(400, "两步验证已开启；如需更换验证器，请先关闭再重新绑定", "mfa_already_enabled")
+    if not secret or len(secret) < 16 or not re.fullmatch(r"[A-Z2-7]+", secret):
+        raise ApiError(400, "密钥格式不正确，请重新开始绑定", "bad_secret")
+    counter = totp_match(secret, code)
+    if counter is None:
+        raise ApiError(400, "验证码不正确", "bad_code")
+    conn.execute("UPDATE users SET totp_secret=?, totp_enabled=1, totp_last_counter=?, updated_at=? WHERE id=?",
+                 (secret, counter, now_ts(), ctx["user"]["id"]))
     conn.commit()
     codes = gen_recovery_codes(conn, ctx["user"]["id"])
+    revoke_other_sessions(conn, ctx["user"]["id"], _session_token(ctx))
     audit(conn, "mfa_enabled", ctx["user"]["username"], ctx["ip"])
     conn.commit()
     return {"ok": True, "recovery_codes": codes}
@@ -320,11 +390,15 @@ def api_mfa_disable(ctx):
     conn = ctx["conn"]
     row = conn.execute("SELECT * FROM users WHERE id=?", (ctx["user"]["id"],)).fetchone()
     code = str(body.get("code") or "").strip()
-    if row["totp_enabled"] and not (verify_totp(row["totp_secret"], code) or use_recovery_code(conn, row["id"], code)):
+    _sensitive_guard(ctx)
+    if row["totp_enabled"] and not (consume_totp(conn, row, code) or (code and use_recovery_code(conn, row["id"], code))):
+        _sensitive_failed(ctx, "mfa_disable")
         raise ApiError(400, "验证码不正确", "bad_code")
+    sensitive_limiter.reset(row["id"])
     conn.execute("UPDATE users SET totp_secret='', totp_enabled=0, updated_at=? WHERE id=?", (now_ts(), row["id"]))
     conn.execute("DELETE FROM recovery_codes WHERE user_id=?", (row["id"],))
     conn.commit()
+    revoke_other_sessions(conn, row["id"], _session_token(ctx))
     audit(conn, "mfa_disabled", ctx["user"]["username"], ctx["ip"])
     conn.commit()
     return {"ok": True}
@@ -338,8 +412,11 @@ def api_mfa_recovery(ctx):
     if not row["totp_enabled"]:
         raise ApiError(400, "尚未开启两步验证", "mfa_not_enabled")
     code = str(body.get("code") or "").strip()
-    if not verify_totp(row["totp_secret"], code):
+    _sensitive_guard(ctx)
+    if not consume_totp(conn, row, code):
+        _sensitive_failed(ctx, "mfa_recovery")
         raise ApiError(400, "验证码不正确", "bad_code")
+    sensitive_limiter.reset(row["id"])
     codes = gen_recovery_codes(conn, row["id"])
     audit(conn, "mfa_recovery_regenerated", ctx["user"]["username"], ctx["ip"])
     conn.commit()
@@ -474,6 +551,7 @@ def api_passkey_delete(ctx):
         raise ApiError(404, "通行密钥不存在", "not_found")
     conn.execute("DELETE FROM passkeys WHERE id=?", (pid,))
     conn.commit()
+    revoke_other_sessions(conn, ctx["user"]["id"], _session_token(ctx))
     audit(conn, "passkey_removed", ctx["user"]["username"], row["name"])
     conn.commit()
     return {"ok": True}
@@ -487,7 +565,9 @@ def api_passkey_login_options(ctx):
         "challenge": challenge,
         "rpId": rp_id,
         "timeout": 60000,
-        "userVerification": "preferred",
+        # Passwordless login replaces both factors, so the authenticator must
+        # verify the user (PIN / biometrics), not just detect presence.
+        "userVerification": "required",
         "allowCredentials": [],
     }
 
@@ -514,7 +594,8 @@ def api_passkey_login(ctx):
         login_limiter.fail(ip)
         raise ApiError(401, "未找到对应的通行密钥，请先使用密码登录后在设置中添加", "unknown_passkey")
     try:
-        res = webauthn.verify_assertion(credential, rec["origin"], rec["rp_id"], dict(pk), challenge)
+        res = webauthn.verify_assertion(credential, rec["origin"], rec["rp_id"], dict(pk), challenge,
+                                        require_uv=True)
     except ValueError as e:
         login_limiter.fail(ip)
         audit(conn, "passkey_login_failed", cred_id[:32], str(e)[:120])
@@ -527,6 +608,7 @@ def api_passkey_login(ctx):
         except Exception:
             decoded = ""
         if decoded != str(pk["user_id"]):
+            login_limiter.fail(ip)
             raise ApiError(401, "通行密钥与账号不匹配", "invalid_passkey")
     user = conn.execute("SELECT id, username FROM users WHERE id=?", (pk["user_id"],)).fetchone()
     if not user:
@@ -540,7 +622,10 @@ def api_passkey_login(ctx):
     )
     login_limiter.reset(ip)
     purge_expired_sessions(conn)
-    token = create_session(conn, user["id"], ip, ctx["headers"].get("User-Agent", ""), mfa_ok=1)
+    old = _session_token(ctx)
+    if old:
+        delete_session(conn, old)
+    token = create_session(conn, user["id"], ip, _user_agent(ctx), mfa_ok=1)
     audit(conn, "passkey_login", user["username"], ip)
     conn.commit()
     ctx["set_cookie"] = make_cookie(token, ctx["is_https"], SESSION_TTL)
@@ -550,12 +635,13 @@ def api_passkey_login(ctx):
 @route("POST", r"/api/auth/passkeys/mfa/options", False)
 def api_passkey_mfa_options(ctx):
     conn = ctx["conn"]
-    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    token = _session_token(ctx)
     sess = get_session(conn, token)
     if not sess:
-        raise ApiError(401, "请先登录", "unauthorized")
+        raise ApiError(401, "登录已超时，请重新输入密码", "unauthorized")
     if sess["mfa_ok"]:
         return {"ok": True, "passkeys": []}
+    _mfa_guard(ctx, conn, token, sess["user"]["id"])
     rows = conn.execute(
         "SELECT credential_id, transports FROM passkeys WHERE user_id=?", (sess["user"]["id"],)
     ).fetchall()
@@ -582,12 +668,14 @@ def api_passkey_mfa_options(ctx):
 @route("POST", r"/api/auth/passkeys/mfa/verify", False)
 def api_passkey_mfa_verify(ctx):
     conn = ctx["conn"]
-    token = auth.parse_cookies(ctx["headers"].get("Cookie", "")).get(SESSION_COOKIE)
+    token = _session_token(ctx)
     sess = get_session(conn, token)
     if not sess:
-        raise ApiError(401, "请先登录", "unauthorized")
+        raise ApiError(401, "登录已超时，请重新输入密码", "unauthorized")
     if sess["mfa_ok"]:
         return {"user": sess["user"]}
+    uid = sess["user"]["id"]
+    _mfa_guard(ctx, conn, token, uid)
     body = ctx["json"]()
     credential = body.get("credential")
     try:
@@ -603,17 +691,21 @@ def api_passkey_mfa_verify(ctx):
         "SELECT * FROM passkeys WHERE credential_id=? AND user_id=?", (cred_id, sess["user"]["id"])
     ).fetchone()
     if not pk:
+        _mfa_failed(ctx, conn, token, uid, sess["user"]["username"], "passkey")
         raise ApiError(401, "未找到对应的通行密钥", "unknown_passkey")
     try:
         res = webauthn.verify_assertion(credential, rec["origin"], rec["rp_id"], dict(pk), challenge)
     except ValueError as e:
+        _mfa_failed(ctx, conn, token, uid, sess["user"]["username"], "passkey")
         raise ApiError(401, str(e), "invalid_passkey")
     conn.execute(
         "UPDATE passkeys SET sign_count=?, last_used_at=? WHERE id=?", (res["sign_count"], now_ts(), pk["id"])
     )
-    set_session_mfa(conn, token)
+    mfa_login_limiter.reset(uid)
+    new_token = upgrade_session(conn, token, uid, ctx["ip"], _user_agent(ctx))
     audit(conn, "mfa_passkey_verified", sess["user"]["username"], ctx["ip"])
     conn.commit()
+    ctx["set_cookie"] = make_cookie(new_token, ctx["is_https"], SESSION_TTL)
     return {"user": sess["user"]}
 
 
@@ -998,7 +1090,7 @@ def api_ai_confirm(ctx):
     proof = "none"
     code = str(body.get("code") or "").strip()
     if has_totp and code:
-        if verify_totp(urow["totp_secret"], code):
+        if consume_totp(conn, urow, code):
             proof = "totp"
         elif use_recovery_code(conn, uid, code):
             proof = "recovery_code"
@@ -2162,7 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
             body_limit = 16 * 1024 * 1024 if path == "/api/ai/upload" else MAX_PAYLOAD
 
             # CSRF guard for cookie-authenticated write operations
-            if auth_required and method in ("POST", "PATCH", "PUT", "DELETE"):
+            if (auth_required or path.startswith("/api/auth/")) and method in ("POST", "PATCH", "PUT", "DELETE"):
                 origin = get_header(self.headers, "Origin", "")
                 host = get_header(self.headers, "Host", "")
                 if origin:

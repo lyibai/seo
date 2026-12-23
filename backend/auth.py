@@ -16,6 +16,8 @@ import time
 PBKDF2_ITERATIONS = 210_000
 SESSION_COOKIE = "seo_session"
 SESSION_TTL = 7 * 24 * 3600
+# A password-only session waiting for the second factor lives only briefly.
+PENDING_SESSION_TTL = 600
 TOTP_ISSUER = "Lyb Analytics"
 LOCK_FAILURES = 5
 LOCK_SECONDS = 900
@@ -70,17 +72,48 @@ def totp_now(secret, at=None):
     return _totp_at(secret, int((at or time.time()) // 30))
 
 
-def verify_totp(secret, code, window=1, at=None):
+def totp_match(secret, code, window=1, at=None):
+    """Return the matching 30-second counter for ``code``, or None."""
     if not secret or not code:
-        return False
+        return None
     code = str(code).strip().replace(" ", "").replace("-", "")
-    if not code.isdigit():
-        return False
+    if not code.isdigit() or len(code) != 6:
+        return None
     base = int((at or time.time()) // 30)
+    found = None
     for w in range(-window, window + 1):
         if hmac.compare_digest(_totp_at(secret, base + w), code):
-            return True
-    return False
+            found = base + w
+    return found
+
+
+def verify_totp(secret, code, window=1, at=None):
+    return totp_match(secret, code, window, at) is not None
+
+
+def consume_totp(conn, user_row, code, at=None):
+    """Verify a user's TOTP code and mark it used, so it cannot be replayed.
+
+    A code is accepted only if its time step is newer than the last accepted
+    one (RFC 6238 section 5.2).
+    """
+    if not user_row or not user_row["totp_enabled"]:
+        return False
+    counter = totp_match(user_row["totp_secret"], code, at=at)
+    if counter is None:
+        return False
+    try:
+        last = int(user_row["totp_last_counter"] or 0)
+    except (IndexError, KeyError):
+        last = 0
+    if counter <= last:
+        return False
+    cur = conn.execute(
+        "UPDATE users SET totp_last_counter=? WHERE id=? AND totp_last_counter<?",
+        (counter, user_row["id"], counter),
+    )
+    conn.commit()
+    return cur.rowcount == 1
 
 
 def totp_uri(secret, account):
@@ -119,11 +152,26 @@ def use_recovery_code(conn, user_id, code):
     return True
 
 
+_DUMMY_HASH = None
+
+
+def _dummy_hash():
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+    return _DUMMY_HASH
+
+
 def verify_credentials(conn, username, password):
-    """Check username/password with DB-backed lockout (5 failures -> 15 min)."""
+    """Check username/password with DB-backed lockout (5 failures -> 15 min).
+
+    Unknown usernames still run a full PBKDF2 check so response time does not
+    reveal which accounts exist.
+    """
     now = int(time.time())
     row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
     if not row:
+        verify_password(password, _dummy_hash())
         return None, "invalid_credentials"
     if row["locked_until"] and row["locked_until"] > now:
         return None, "locked"
@@ -161,9 +209,10 @@ def parse_cookies(header):
 def create_session(conn, user_id, ip="", user_agent="", mfa_ok=1):
     token = new_session_token()
     now = int(time.time())
+    ttl = SESSION_TTL if mfa_ok else PENDING_SESSION_TTL
     conn.execute(
         "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, user_agent, mfa_ok) VALUES(?,?,?,?,?,?,?)",
-        (token_hash(token), user_id, now, now + SESSION_TTL, ip[:64], user_agent[:200], 1 if mfa_ok else 0),
+        (token_hash(token), user_id, now, now + ttl, (ip or "")[:64], (user_agent or "")[:200], 1 if mfa_ok else 0),
     )
     conn.commit()
     return token
@@ -197,8 +246,22 @@ def get_session_user(conn, token, require_mfa=True):
     return sess["user"]
 
 
-def set_session_mfa(conn, token):
-    conn.execute("UPDATE sessions SET mfa_ok=1 WHERE token_hash=?", (token_hash(token),))
+def upgrade_session(conn, token, user_id, ip="", user_agent=""):
+    """Second factor passed: drop the pending session and issue a fresh token.
+
+    Rotating the token prevents session fixation of the half-authenticated
+    session.
+    """
+    delete_session(conn, token)
+    return create_session(conn, user_id, ip, user_agent, mfa_ok=1)
+
+
+def revoke_other_sessions(conn, user_id, keep_token=None):
+    """Sign out every other device after a security-relevant change."""
+    if keep_token:
+        conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, token_hash(keep_token)))
+    else:
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
     conn.commit()
 
 

@@ -40,6 +40,20 @@ WINDOWS_EDGE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
 GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 
 
+def fresh_totp(db_path, secret):
+    """Current TOTP code as if the previous code's time step had passed.
+
+    The server rejects a code whose 30 s step was already used (replay
+    protection), so tests that verify several times in a row forget the
+    last accepted step first.
+    """
+    conn = db.connect(db_path)
+    conn.execute("UPDATE users SET totp_last_counter=0")
+    conn.commit()
+    conn.close()
+    return auth.totp_now(secret)
+
+
 class ClassifierTests(unittest.TestCase):
     def test_bots(self):
         self.assertTrue(ua_module.is_bot(GOOGLEBOT))
@@ -635,7 +649,7 @@ class AuthAndAiTests(unittest.TestCase):
         self.assertEqual(st, 401)
         st, d = self.request("GET", "/api/auth/me", opener=op2)
         self.assertTrue(d.get("mfa_required"))
-        st, d = self.request("POST", "/api/auth/mfa/verify", {"code": auth.totp_now(secret)}, opener=op2)
+        st, d = self.request("POST", "/api/auth/mfa/verify", {"code": fresh_totp(self.db_path, secret)}, opener=op2)
         self.assertEqual(st, 200)
         st, d = self.request("GET", "/api/sites", opener=op2)
         self.assertEqual(st, 200)
@@ -947,7 +961,7 @@ class AiAgentTests(unittest.TestCase):
             row = conn.execute("SELECT totp_secret FROM users WHERE username='admin'").fetchone()
             conn.close()
             st, d = self.request("POST", "/api/auth/mfa/verify",
-                                 {"code": auth.totp_now(row["totp_secret"])}, opener=opener)
+                                 {"code": fresh_totp(self.db_path, row["totp_secret"])}, opener=opener)
         return st, d
 
     def test_upload_extract_and_settings(self):
@@ -1081,7 +1095,7 @@ class AiAgentTests(unittest.TestCase):
                                  {"secret": secret, "code": auth.totp_now(secret)}, opener=op)
             self.assertEqual(st, 200)
             st, res = self.request("POST", "/api/ai/confirm",
-                                   {"token": token, "code": auth.totp_now(secret)}, opener=op)
+                                   {"token": token, "code": fresh_totp(self.db_path, secret)}, opener=op)
             self.assertEqual(st, 200)
             self.assertTrue(res["results"][0]["ok"])
             self.assertEqual(res["results"][0]["result"]["domain"], "ai-new.example.com")
@@ -1091,7 +1105,7 @@ class AiAgentTests(unittest.TestCase):
             self.assertTrue(new_site["settings"].get("track_bots"))
             # single-use token
             st, res = self.request("POST", "/api/ai/confirm",
-                                   {"token": token, "code": auth.totp_now(secret)}, opener=op)
+                                   {"token": token, "code": fresh_totp(self.db_path, secret)}, opener=op)
             self.assertEqual(st, 404)
 
             # update_site (merge settings, do not wipe track_bots) then clear_site_data
@@ -1113,7 +1127,7 @@ class AiAgentTests(unittest.TestCase):
                                   "mode": "agent"}, opener=op)
             self.assertTrue(d["pending"])
             st, res = self.request("POST", "/api/ai/confirm",
-                                   {"token": d["pending"]["token"], "code": auth.totp_now(secret)}, opener=op)
+                                   {"token": d["pending"]["token"], "code": fresh_totp(self.db_path, secret)}, opener=op)
             self.assertTrue(res["results"][0]["ok"])
             settings = res["results"][0]["result"]["settings"]
             self.assertFalse(settings["enabled"])
@@ -1128,7 +1142,7 @@ class AiAgentTests(unittest.TestCase):
             st, res = self.request("POST", "/api/ai/cancel", {"token": tok2}, opener=op)
             self.assertEqual(st, 200)
             st, res = self.request("POST", "/api/ai/confirm",
-                                   {"token": tok2, "code": auth.totp_now(secret)}, opener=op)
+                                   {"token": tok2, "code": fresh_totp(self.db_path, secret)}, opener=op)
             self.assertEqual(st, 404)
 
             # step-up: when TOTP enabled, confirm requires a valid code
@@ -1143,7 +1157,7 @@ class AiAgentTests(unittest.TestCase):
             st, res = self.request("POST", "/api/ai/confirm", {"token": tok3, "code": "000000"}, opener=op)
             self.assertEqual(st, 400)
             st, res = self.request("POST", "/api/ai/confirm",
-                                   {"token": tok3, "code": auth.totp_now(secret)}, opener=op)
+                                   {"token": tok3, "code": fresh_totp(self.db_path, secret)}, opener=op)
             self.assertEqual(st, 200)
             self.assertEqual(res["verified_by"], "totp")
         finally:
@@ -1326,3 +1340,174 @@ class InsightsTests(ApiTests):
         for t in ("goals", "funnels", "perf", "errors"):
             self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {t} WHERE site_id=?", (sid,)).fetchone()[0], 0, t)
         conn.close()
+
+
+def _hdrs(d):
+    from email.message import Message
+    m = Message()
+    for k, v in d.items():
+        m[k] = v
+    return m
+
+
+class ClientIpTests(unittest.TestCase):
+    """Forwarding headers are trusted only from our own reverse proxy."""
+
+    def test_spoofed_headers_from_public_peer_are_ignored(self):
+        from collector import client_ip
+        h = _hdrs({"CF-Connecting-IP": "1.2.3.4", "X-Real-IP": "5.6.7.8", "X-Forwarded-For": "9.9.9.9"})
+        self.assertEqual(client_ip(h, "203.0.113.7"), "203.0.113.7")
+
+    def test_proxy_headers_from_loopback(self):
+        from collector import client_ip
+        self.assertEqual(client_ip(_hdrs({"X-Real-IP": "198.51.100.4"}), "127.0.0.1"), "198.51.100.4")
+        # last X-Forwarded-For hop is the one our proxy appended; a client prefix is ignored
+        self.assertEqual(client_ip(_hdrs({"X-Forwarded-For": "6.6.6.6, 198.51.100.9"}), "127.0.0.1"), "198.51.100.9")
+        # CDN headers need explicit opt-in; garbage values are ignored
+        self.assertEqual(client_ip(_hdrs({"CF-Connecting-IP": "1.2.3.4", "X-Real-IP": "198.51.100.4"}), "127.0.0.1"),
+                         "198.51.100.4")
+        self.assertEqual(client_ip(_hdrs({"X-Real-IP": "not-an-ip"}), "::1"), "::1")
+        os.environ["SEO_TRUST_CDN_HEADERS"] = "1"
+        try:
+            self.assertEqual(client_ip(_hdrs({"CF-Connecting-IP": "1.2.3.4"}), "127.0.0.1"), "1.2.3.4")
+        finally:
+            os.environ.pop("SEO_TRUST_CDN_HEADERS", None)
+
+
+class LoginSecurityTests(ApiTests):
+    """Regression tests for the login hardening (MFA brute force, replay, fixation...)."""
+    test_full_flow = None
+    test_static_spa_and_security_headers = None
+
+    def setUp(self):
+        for lim in (app_module.login_limiter, app_module.login_limiter_user):
+            lim.failures.clear()
+        for lim in (app_module.mfa_login_limiter, app_module.sensitive_limiter, app_module.ai_confirm_limiter):
+            lim._fails.clear()
+        conn = db.connect(self.db_path)
+        conn.execute("UPDATE users SET totp_enabled=0, totp_secret='', totp_last_counter=0, "
+                     "failed_logins=0, locked_until=0")
+        conn.execute("DELETE FROM sessions")
+        conn.commit()
+        conn.close()
+
+    def _opener(self):
+        cj = CookieJar()
+        return cj, urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+    def _cookie(self, cj):
+        for c in cj:
+            if c.name == "seo_session":
+                return c.value
+        return None
+
+    def _enable_mfa(self):
+        _, op = self._opener()
+        st, _ = self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"}, opener=op)
+        self.assertEqual(st, 200)
+        st, d = self.request("POST", "/api/auth/mfa/setup", opener=op)
+        secret = d["secret"]
+        st, d = self.request("POST", "/api/auth/mfa/enable", {"secret": secret, "code": auth.totp_now(secret)},
+                             opener=op)
+        self.assertEqual(st, 200)
+        return secret, op, d["recovery_codes"]
+
+    def test_totp_replay_rejected(self):
+        secret, _, _ = self._enable_mfa()
+        conn = db.connect(self.db_path)
+        conn.execute("UPDATE users SET totp_last_counter=0")
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+        code = auth.totp_now(secret)
+        self.assertTrue(auth.consume_totp(conn, row, code))
+        row = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+        self.assertFalse(auth.consume_totp(conn, row, code))
+        conn.close()
+
+    def test_mfa_bruteforce_limited_and_session_rotated(self):
+        secret, _, _ = self._enable_mfa()
+        cj, op = self._opener()
+        st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"}, opener=op)
+        self.assertTrue(d.get("mfa_required"))
+        pending = self._cookie(cj)
+        conn = db.connect(self.db_path)
+        row = conn.execute("SELECT expires_at, created_at FROM sessions WHERE token_hash=?",
+                           (auth.token_hash(pending),)).fetchone()
+        conn.close()
+        self.assertLessEqual(row["expires_at"] - row["created_at"], auth.PENDING_SESSION_TTL)
+
+        # correct code -> new token, old pending token is gone
+        st, d = self.request("POST", "/api/auth/mfa/verify", {"code": fresh_totp(self.db_path, secret)}, opener=op)
+        self.assertEqual(st, 200)
+        full = self._cookie(cj)
+        self.assertTrue(full and full != pending)
+        conn = db.connect(self.db_path)
+        self.assertIsNone(auth.get_session(conn, pending))
+        self.assertTrue(auth.get_session(conn, full)["mfa_ok"])
+        conn.close()
+
+        # brute force: 5 wrong codes kill the pending session
+        cj2, op2 = self._opener()
+        self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"}, opener=op2)
+        statuses = []
+        for i in range(5):
+            st, d = self.request("POST", "/api/auth/mfa/verify", {"code": "%06d" % i}, opener=op2)
+            statuses.append(st)
+        self.assertEqual(statuses[:4], [401] * 4)
+        self.assertEqual(statuses[4], 429)
+        st, d = self.request("POST", "/api/auth/mfa/verify", {"code": fresh_totp(self.db_path, secret)}, opener=op2)
+        self.assertIn(st, (401, 429))
+        st, d = self.request("GET", "/api/sites", opener=op2)
+        self.assertEqual(st, 401)
+
+    def test_locked_and_unknown_accounts_look_the_same(self):
+        _, op = self._opener()
+        for name in ("admin", "nobody-here"):
+            codes = []
+            for _ in range(6):
+                st, d = self.request("POST", "/api/auth/login", {"username": name, "password": "wrong-pass-1"},
+                                     opener=op)
+                codes.append((st, d.get("code")))
+            self.assertEqual(codes[-1], (429, "rate_limited"), name)
+            self.assertNotIn("account_locked", json.dumps(codes))
+            app_module.login_limiter.failures.clear()
+
+    def test_mfa_enable_cannot_overwrite_and_disable_revokes_others(self):
+        secret, op, codes = self._enable_mfa()
+        st, d = self.request("POST", "/api/auth/mfa/setup", opener=op)
+        other = d["secret"]
+        st, d = self.request("POST", "/api/auth/mfa/enable", {"secret": other, "code": auth.totp_now(other)},
+                             opener=op)
+        self.assertEqual((st, d.get("code")), (400, "mfa_already_enabled"))
+
+        # second device
+        _, op2 = self._opener()
+        self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"}, opener=op2)
+        st, _ = self.request("POST", "/api/auth/mfa/verify", {"code": codes[0]}, opener=op2)
+        self.assertEqual(st, 200)
+        st, _ = self.request("GET", "/api/sites", opener=op2)
+        self.assertEqual(st, 200)
+        st, _ = self.request("POST", "/api/auth/mfa/disable", {"code": fresh_totp(self.db_path, secret)}, opener=op)
+        self.assertEqual(st, 200)
+        st, _ = self.request("GET", "/api/sites", opener=op2)
+        self.assertEqual(st, 401)
+        st, _ = self.request("GET", "/api/sites", opener=op)
+        self.assertEqual(st, 200)
+
+    def test_reverify_attempts_limited(self):
+        _, op = self._opener()
+        self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"}, opener=op)
+        sts = [self.request("POST", "/api/auth/password",
+                            {"current_password": "wrong-pass-%d" % i, "new_password": "NewPass12345"},
+                            opener=op)[0] for i in range(6)]
+        self.assertEqual(sts[:5], [400] * 5)
+        self.assertEqual(sts[5], 429)
+
+    def test_login_csrf_rejected(self):
+        _, op = self._opener()
+        st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"},
+                             headers={"Origin": "https://evil.example"}, opener=op)
+        self.assertEqual((st, d.get("code")), (403, "csrf"))
+        st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"},
+                             headers={"Origin": self.base}, opener=op)
+        self.assertEqual(st, 200)
