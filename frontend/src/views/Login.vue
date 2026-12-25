@@ -55,6 +55,7 @@
         </div>
       </form>
     </section>
+    <CookieNotice />
   </div>
 </template>
 
@@ -64,6 +65,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { MInput } from 'morya-ui/input'
 import { MButton } from 'morya-ui/button'
 import Icon from '../components/Icon.vue'
+import CookieNotice from '../components/CookieNotice.vue'
 import { api } from '../api'
 import { ensureUser, loadSites, state } from '../store'
 import { passkeyLogin, passkeyMfaVerify, passkeySupported } from '../webauthn'

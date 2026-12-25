@@ -709,6 +709,77 @@ def api_passkey_mfa_verify(ctx):
     return {"user": sess["user"]}
 
 
+# --------------------------------------------------------------------------- login-page cookie notice
+
+COOKIE_NOTICE_DEFAULT = (
+    "本站仅使用必要的 Cookie（seo_session）来保持你的登录状态和账号安全，"
+    "不用于广告或跨站追踪，也不会与第三方共享。继续使用即表示你同意使用该 Cookie。"
+)
+COOKIE_NOTICE_MAX = 500
+
+
+def _cookie_notice_settings(conn):
+    rows = conn.execute("SELECT key, value FROM settings WHERE key LIKE 'cookie_notice.%'").fetchall()
+    vals = {r["key"].split(".", 1)[1]: r["value"] for r in rows}
+    try:
+        version = int(vals.get("version") or 1)
+    except ValueError:
+        version = 1
+    return {
+        "enabled": vals.get("enabled", "1") not in ("0", "false", "False", ""),
+        "text": vals.get("text", ""),
+        "version": version,
+    }
+
+
+def _save_setting(conn, key, value):
+    conn.execute(
+        "INSERT INTO settings(key, value, updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (key, str(value), now_ts()),
+    )
+
+
+@route("GET", r"/api/public/cookie-notice", False)
+def api_cookie_notice_public(ctx):
+    cfg = _cookie_notice_settings(ctx["conn"])
+    if not cfg["enabled"]:
+        return {"enabled": False}
+    return {"enabled": True, "text": cfg["text"] or COOKIE_NOTICE_DEFAULT, "version": cfg["version"]}
+
+
+@route("GET", r"/api/settings/cookie-notice")
+def api_cookie_notice_get(ctx):
+    cfg = _cookie_notice_settings(ctx["conn"])
+    cfg["default_text"] = COOKIE_NOTICE_DEFAULT
+    return cfg
+
+
+@route("PUT", r"/api/settings/cookie-notice")
+def api_cookie_notice_put(ctx):
+    body = ctx["json"]()
+    conn = ctx["conn"]
+    cur = _cookie_notice_settings(conn)
+    enabled = bool(body.get("enabled", cur["enabled"]))
+    text = str(body.get("text", cur["text"]) or "").strip()
+    if len(text) > COOKIE_NOTICE_MAX:
+        raise ApiError(400, f"声明文字最多 {COOKIE_NOTICE_MAX} 字", "too_long")
+    version = cur["version"]
+    # New wording or an explicit request: everyone is asked again.
+    if text != cur["text"] or body.get("reprompt"):
+        version += 1
+    _save_setting(conn, "cookie_notice.enabled", "1" if enabled else "0")
+    _save_setting(conn, "cookie_notice.text", text)
+    _save_setting(conn, "cookie_notice.version", version)
+    conn.commit()
+    audit(conn, "cookie_notice_updated", ctx["user"]["username"],
+          f"enabled={int(enabled)} version={version}")
+    conn.commit()
+    out = _cookie_notice_settings(conn)
+    out["default_text"] = COOKIE_NOTICE_DEFAULT
+    return out
+
+
 # --------------------------------------------------------------------------- AI assistant
 
 @route("GET", r"/api/ai/config")

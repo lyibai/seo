@@ -1511,3 +1511,47 @@ class LoginSecurityTests(ApiTests):
         st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "testpass123"},
                              headers={"Origin": self.base}, opener=op)
         self.assertEqual(st, 200)
+
+
+class CookieNoticeTests(ApiTests):
+    """Login-page cookie notice: public read, admin toggle, re-prompt on change."""
+    test_full_flow = None
+    test_static_spa_and_security_headers = None
+
+    def test_cookie_notice_toggle_and_version(self):
+        _, op = CookieJar(), urllib.request.build_opener()
+        st, d = self.request("GET", "/api/public/cookie-notice", opener=op)
+        self.assertEqual(st, 200)
+        self.assertTrue(d["enabled"])
+        self.assertIn("seo_session", d["text"])
+        v1 = d["version"]
+
+        # settings need login
+        st, _ = self.request("PUT", "/api/settings/cookie-notice", {"enabled": False}, opener=op)
+        self.assertEqual(st, 401)
+        self.login()
+
+        # disable -> public endpoint hides it, version unchanged
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"enabled": False})
+        self.assertEqual((st, d["enabled"], d["version"]), (200, False, v1))
+        st, d = self.request("GET", "/api/public/cookie-notice", opener=op)
+        self.assertEqual(d, {"enabled": False})
+
+        # custom text bumps the version (everyone is asked again)
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"enabled": True, "text": "自定义声明"})
+        self.assertEqual(d["version"], v1 + 1)
+        st, d = self.request("GET", "/api/public/cookie-notice", opener=op)
+        self.assertEqual((d["enabled"], d["text"], d["version"]), (True, "自定义声明", v1 + 1))
+
+        # same text: no bump; explicit reprompt: bump
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"enabled": True, "text": "自定义声明"})
+        self.assertEqual(d["version"], v1 + 1)
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"enabled": True, "reprompt": True})
+        self.assertEqual(d["version"], v1 + 2)
+
+        # blank text falls back to the default wording; length limit
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"text": ""})
+        st, d = self.request("GET", "/api/public/cookie-notice", opener=op)
+        self.assertIn("seo_session", d["text"])
+        st, d = self.request("PUT", "/api/settings/cookie-notice", {"text": "x" * 501})
+        self.assertEqual(st, 400)

@@ -123,6 +123,16 @@
 
 通行密钥（Passkey / WebAuthn）基于纯标准库实现（`backend/webauthn.py`）：CBOR 解析、COSE 公钥解析、ES256（P-256 ECDSA）与 RS256 验签、一次性 challenge（5 分钟过期）。注册/登录均校验 `clientDataJSON` 的类型、challenge、origin 与 `rpIdHash`，断言校验签名并检查签名计数器；仅支持 `webauthn.create` / `webauthn.get`，不信任证明链（attestation 仅用于自证）。RP ID 默认取请求 Host（可用 `SEO_RP_ID`、`SEO_ORIGIN` 覆盖）。
 
+## 登录页 Cookie 声明
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/public/cookie-notice` | 无需登录。开启时返回 `{enabled:true, text, version}`，关闭时返回 `{enabled:false}` |
+| GET | `/api/settings/cookie-notice` | `{enabled, text, default_text, version}`；`text` 为空表示使用默认文字 |
+| PUT | `/api/settings/cookie-notice` | `{"enabled","text","reprompt"}`；文字最多 500 字。修改文字或 `reprompt:true` 时 `version+1`，所有访客会重新看到一次 |
+
+登录页底部悬浮显示声明；访客点击「同意并继续」后，把当前 `version` 记在浏览器 `localStorage`（键 `lyb_cookie_notice`），并写一份同名的一方 Cookie 作为备用（1 年，SameSite=Lax）。版本一致就不再显示。默认开启，可在「设置 → 登录页 Cookie 声明」关闭。
+
 ## AI 助手（仅管理员）
 
 | 方法 | 路径 | 说明 |

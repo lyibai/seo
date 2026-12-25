@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <div class="page-title">设置</div>
-        <div class="page-sub">账号安全、外观主题、IP 归属地、AI 助手与系统信息</div>
+        <div class="page-sub">账号安全、外观主题、IP 归属地、登录页 Cookie 声明、AI 助手与系统信息</div>
       </div>
     </div>
 
@@ -208,6 +208,30 @@
             </div>
             <div class="text-sm muted">
               数据来源：ip2region（Apache-2.0，自动每 14 天更新）。在线接口地址由环境变量 SEO_GEO_API 配置，留空即关闭；只在离线库查不到时才会把该 IP 发给在线接口。
+            </div>
+          </div>
+          <div v-else class="loading-block">正在加载…</div>
+        </DataCard>
+      </div>
+
+      <div class="col-12">
+        <DataCard title="登录页 Cookie 声明" subtitle="打开登录页时在底部悬浮提示；访客点击「同意并继续」后，同一浏览器不再显示">
+          <div v-if="cookieNotice.loaded" class="form-grid">
+            <div class="flex gap-8" style="align-items: center">
+              <MSwitch v-model="cookieNotice.enabled" />
+              <span class="text-sm">{{ cookieNotice.enabled ? '已开启：首次访问登录页会看到声明' : '已关闭：登录页不显示声明' }}</span>
+            </div>
+            <div class="field">
+              <label class="field-label">声明文字（可选，留空使用默认文字；修改后所有人会重新看到一次）</label>
+              <textarea v-model="cookieNotice.text" class="field-input" rows="3" maxlength="500"
+                        :placeholder="cookieNotice.default_text"></textarea>
+              <div class="text-sm muted">{{ cookieNotice.text.length }} / 500</div>
+            </div>
+            <div v-if="cookieNoticeError" class="login-error" style="margin: 0">{{ cookieNoticeError }}</div>
+            <div class="flex gap-8 wrap">
+              <MButton type="primary" :loading="cookieNoticeSaving" label="保存" @click="saveCookieNotice(false)" />
+              <MButton :loading="cookieNoticeSaving" :disabled="!cookieNotice.enabled" label="让所有人重新确认一次"
+                       @click="saveCookieNotice(true)" />
             </div>
           </div>
           <div v-else class="loading-block">正在加载…</div>
@@ -718,8 +742,38 @@ async function clearAiKey() {
   }
 }
 
+const cookieNotice = reactive({ loaded: false, enabled: true, text: '', default_text: '', version: 1 })
+const cookieNoticeSaving = ref(false)
+const cookieNoticeError = ref('')
+
+async function loadCookieNotice() {
+  try {
+    Object.assign(cookieNotice, await api.get('/api/settings/cookie-notice'), { loaded: true })
+  } catch (e) {
+    cookieNoticeError.value = e.message || '加载失败'
+    cookieNotice.loaded = true
+  }
+}
+
+async function saveCookieNotice(reprompt) {
+  cookieNoticeError.value = ''
+  cookieNoticeSaving.value = true
+  try {
+    const d = await api.put('/api/settings/cookie-notice', {
+      enabled: cookieNotice.enabled, text: cookieNotice.text.trim(), reprompt: !!reprompt,
+    })
+    Object.assign(cookieNotice, d)
+    message.success(reprompt ? '已保存，所有访客下次打开登录页会重新看到声明' : '已保存')
+  } catch (e) {
+    cookieNoticeError.value = e.message || '保存失败'
+  } finally {
+    cookieNoticeSaving.value = false
+  }
+}
+
 onMounted(async () => {
   loadSecurity()
+  loadCookieNotice()
   loadPasskeys()
   loadAi()
   loadGeo()
