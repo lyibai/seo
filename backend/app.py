@@ -60,6 +60,8 @@ from auth import (  # noqa: E402
 )
 from collector import (  # noqa: E402
     GeoResolver,
+    MAX_BATCH_HITS,
+    MAX_BATCH_PAYLOAD,
     MAX_PAYLOAD,
     build_event,
     build_pageview,
@@ -95,6 +97,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 TRACKER_FILE = os.path.join(BASE_DIR, "tracker.js")
 MAX_EXPORT_ROWS = 100_000
+# Request bodies are limited in one place (_handle); every path not listed gets MAX_PAYLOAD.
+BODY_LIMITS = {"/api/ai/upload": 16 * 1024 * 1024, "/api/collect/batch": MAX_BATCH_PAYLOAD}
 
 ALLOW_ANY_ORIGIN = os.environ.get("SEO_ALLOW_ANY_ORIGIN", "") in ("1", "true", "yes")
 
@@ -1620,8 +1624,8 @@ def api_collect_batch(ctx):
     if not batch_limiter.allow(ctx["ip"]):
         return {"_status": 204}
     raw = ctx["body"]
-    if not raw or len(raw) > MAX_PAYLOAD * 4:
-        raise ApiError(413, "payload too large", "too_large")
+    if not raw:
+        raise ApiError(400, "empty body", "empty_body")
     try:
         payload = json.loads(raw.decode("utf-8", "replace"))
     except Exception:
@@ -1635,7 +1639,7 @@ def api_collect_batch(ctx):
     ipaddress = None
     accepted = 0
     sites_cache = {}
-    for hit in hits[:500]:
+    for hit in hits[:MAX_BATCH_HITS]:
         if not isinstance(hit, dict):
             continue
         token = str(hit.get("s") or "")
@@ -2325,7 +2329,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "接口不存在", "not_found")
             _, auth_required, fn, mo = matched
 
-            body_limit = 16 * 1024 * 1024 if path == "/api/ai/upload" else MAX_PAYLOAD
+            body_limit = BODY_LIMITS.get(path, MAX_PAYLOAD)
 
             # CSRF guard for cookie-authenticated write operations
             if (auth_required or path.startswith("/api/auth/")) and method in ("POST", "PATCH", "PUT", "DELETE"):
