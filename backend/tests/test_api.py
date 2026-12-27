@@ -1582,3 +1582,144 @@ class IconTests(ApiTests):
             html = resp.read().decode()
         for needle in ('href="/favicon.ico"', 'href="/favicon.svg"', 'rel="apple-touch-icon"', 'rel="manifest"'):
             self.assertIn(needle, html)
+
+
+def _load_shipper():
+    import importlib.util
+    path = os.path.join(os.path.dirname(BACKEND), "scripts", "log_shipper.py")
+    spec = importlib.util.spec_from_file_location("log_shipper", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.log = lambda msg: None
+    return mod
+
+
+class LogShipperTests(ApiTests):
+    """The log shipper against the real batch endpoint: default batch size, backlogs, refusals, lost connections."""
+    test_full_flow = None
+    test_static_spa_and_security_headers = None
+
+    def setUp(self):
+        self.shipper = _load_shipper()
+        self.dir = tempfile.mkdtemp(dir=self.tmp.name)
+        self.log_file = os.path.join(self.dir, "access.log")
+        self.state_file = os.path.join(self.dir, "state.json")
+        self.map_file = os.path.join(self.dir, "sites.json")
+        conn = db.connect(self.db_path)
+        self.sid, token, now = db.new_site_id(conn), db.new_site_token(), int(time.time())
+        self.host = f"{self.sid}.example.com".lower().replace("_", "-")
+        conn.execute("INSERT INTO sites(id, token, name, domain, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                     (self.sid, token, "Logs", self.host, now, now))
+        conn.commit()
+        conn.close()
+        with open(self.map_file, "w") as f:
+            json.dump({"sites": {self.host: token}}, f)
+
+    def write(self, start, count, ua=CHROME_MAC, ref="https://www.example.org/some/page?q=1"):
+        now = int(time.time())
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            for i in range(start, start + count):
+                f.write(json.dumps({"ts": now - 5000 + i, "host": self.host, "method": "GET", "uri": f"/api/item/{i}",
+                                    "status": 200, "ip": f"203.0.113.{i % 250 + 1}", "xff": "", "ref": ref, "ua": ua},
+                                   ensure_ascii=False) + "\n")
+
+    def ship(self, **kw):
+        return self.shipper.ship_once(self.log_file, self.map_file, self.state_file,
+                                      self.base + "/api/collect/batch", **kw)
+
+    def rows(self):
+        conn = db.connect(self.db_path)
+        try:
+            return conn.execute("SELECT COUNT(*) AS c, COUNT(DISTINCT path) AS p FROM pageviews WHERE site_id=?",
+                                (self.sid,)).fetchone()["p"]
+        finally:
+            conn.close()
+
+    def offset(self):
+        with open(self.state_file) as f:
+            return json.load(f)[self.log_file]["offset"]
+
+    def test_default_batch_is_accepted(self):
+        self.write(0, 200)
+        calls = []
+        real = self.shipper.post_batch
+        self.shipper.post_batch = lambda e, h, **k: calls.append(real(e, h, **k)) or calls[-1]
+        self.assertEqual(self.ship(), (200, 200))
+        self.assertTrue(all(ok for ok, _ in calls), calls)
+        self.assertEqual(self.rows(), 200)
+        self.assertEqual(self.offset(), os.path.getsize(self.log_file))
+
+    def test_stuck_backlog_recovers(self):
+        # what an installation stuck on the old version looks like: some lines done, the rest never accepted
+        self.write(0, 10)
+        done = os.path.getsize(self.log_file)
+        self.write(10, 900, ua=CHROME_MAC + " 浏览器" * 60, ref="https://www.example.org/" + "x" * 700)
+        with open(self.state_file, "w") as f:
+            json.dump({self.log_file: {"inode": os.stat(self.log_file).st_ino, "offset": done}}, f)
+        self.assertEqual(self.ship(), (900, 900))
+        self.assertEqual(self.rows(), 900)
+        self.assertEqual(self.ship(), (0, 0))
+        self.write(910, 3)
+        self.assertEqual(self.ship(), (3, 3))
+
+    def test_failure_in_the_middle_loses_nothing(self):
+        self.write(0, 500)
+        real, n = self.shipper.post_batch, []
+
+        def flaky(endpoint, hits, **kw):
+            n.append(len(hits))
+            return real(endpoint, hits, **kw) if len(n) != 2 else (False, "timed out")
+        self.shipper.post_batch = flaky
+        first = self.ship()[1]
+        self.assertEqual(first, n[0])
+        self.assertLess(self.offset(), os.path.getsize(self.log_file))
+        self.assertEqual(self.ship(), (500 - first, 500 - first))
+        self.assertEqual(self.rows(), 500)
+        self.assertEqual(self.offset(), os.path.getsize(self.log_file))
+
+    def test_smaller_server_limit_splits_and_never_repeats(self):
+        self.write(0, 200)
+        self.write(200, 1, ref="https://www.example.org/" + "x" * 700)
+        self.write(201, 20)
+        real, sizes = self.shipper.post_batch, []
+
+        def strict(endpoint, hits, **kw):       # an older server: 16 KB, and one line that can never fit
+            size = len(json.dumps(hits))
+            sizes.append(size)
+            if size > 16 * 1024 or any("item/200" in h["p"] for h in hits):
+                return False, 413
+            return real(endpoint, hits, **kw)
+        self.shipper.post_batch = strict
+        self.assertEqual(self.ship(), (221, 220))
+        self.assertEqual(self.rows(), 220)
+        self.assertEqual(self.offset(), os.path.getsize(self.log_file))
+        self.assertEqual(self.ship(), (0, 0))
+
+    def test_partial_line_waits_for_its_end(self):
+        self.write(0, 2)
+        whole = os.path.getsize(self.log_file)
+        with open(self.log_file, "a") as f:
+            f.write('{"ts": 1, "host": "')
+        self.assertEqual(self.ship(), (2, 2))
+        self.assertEqual(self.offset(), whole)
+
+    def test_limits_agree(self):
+        self.assertLessEqual(self.shipper.MAX_BATCH_BYTES, collector.MAX_BATCH_PAYLOAD)
+        self.assertLessEqual(self.shipper.MAX_BATCH_HITS, collector.MAX_BATCH_HITS)
+        self.assertLessEqual(self.shipper.DEFAULT_BATCH, self.shipper.MAX_BATCH_HITS)
+        with open(os.path.join(os.path.dirname(BACKEND), "deploy", "install.sh"), encoding="utf-8") as f:
+            nginx_kb = int(f.read().split("client_max_body_size ")[1].split("k;")[0])
+        self.assertGreaterEqual(nginx_kb * 1024, collector.MAX_BATCH_PAYLOAD)
+        # the endpoint accepts exactly its documented size, one byte more is refused, other paths keep 16 KB
+        import http.client
+        for path, size, want in (("/api/collect/batch", collector.MAX_BATCH_PAYLOAD, 400),
+                                 ("/api/collect/batch", collector.MAX_BATCH_PAYLOAD + 1, 413),
+                                 ("/api/collect", collector.MAX_PAYLOAD + 1, 413)):
+            c = http.client.HTTPConnection(self.base.split("//")[1], timeout=10)
+            c.putrequest("POST", path)
+            c.putheader("Content-Length", str(size))
+            c.endheaders()
+            if want != 413:
+                c.send(b"x" * size)
+            self.assertEqual(c.getresponse().status, want, (path, size))
+            c.close()

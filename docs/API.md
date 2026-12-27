@@ -212,7 +212,7 @@ AI 助手新增只读工具：`get_goals / get_funnel / get_performance / get_er
 {"hits":[{"s":"wa_...","h":"ip.lyb-world.com","p":"/","ts":1797390000,"ip":"203.0.113.9","ua":"curl/8.4.0","r":"","pid":"<24位幂等ID>"}]}
 ```
 
-单次最多 500 条；`pid` 相同自动去重；`h` 必须属于该站点域名/别名。适用于 ip-service 等无浏览器脚本的 API 站点（见 `scripts/log_shipper.py`）。
+单次最多 500 条、请求体不超过 64 KB（超过返回 413，应减半重发，不要原样重试）；`pid` 相同自动去重；`h` 必须属于该站点域名/别名。适用于 ip-service 等无浏览器脚本的 API 站点（见 `scripts/log_shipper.py`）。
 
 ## 健康检查
 

@@ -13,6 +13,10 @@ from db import normalize_host, site_domains
 from ua import is_bot, parse_ua
 
 MAX_PAYLOAD = 16 * 1024
+# /api/collect/batch limits. scripts/log_shipper.py (copied to other servers, so it cannot import this)
+# and client_max_body_size in deploy/install.sh must fit within / allow these; BatchLimitTests checks both.
+MAX_BATCH_PAYLOAD = 64 * 1024
+MAX_BATCH_HITS = 500
 
 SEARCH_ENGINES = (
     "google.", "bing.com", "baidu.com", "yahoo.", "duckduckgo.com", "yandex.",

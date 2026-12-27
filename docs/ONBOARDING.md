@@ -181,6 +181,16 @@ python3 scripts/log_shipper.py --log /var/log/nginx/seo-ip-access.log \
 
 脚本按 inode + 字节偏移断点续读，支持日志轮转；每条命中带幂等 `pid`，重复上报不会重复计数。
 
+- **批量上限**：默认每批 200 条，同时按 60 KB 自动切分；收到 413 会减半重发，不会卡在同一批。每成功一批就保存一次进度，中途断线只重发没成功的部分。
+- **旧版本升级**：旧版脚本积压较多时会一直收到 413、进度不动。换上新的 `log_shipper.py` 并重启服务，当前日志文件里的积压会自动补传。
+- **已经轮转走的日志**：不会自动补传。需要时先解压，再单独跑一次，状态文件另用一个，避免影响正在运行的服务：
+
+```bash
+python3 scripts/log_shipper.py --log /var/log/nginx/seo-ip-access.log.1 \
+  --map /etc/seo-log-shipper/sites.json --state /tmp/seo-backfill.json \
+  --endpoint https://<统计平台域名>/api/collect/batch --once
+```
+
 ## 7. 安全与隐私说明
 
 - 访客标识为浏览器本地随机 ID，不跨站点共享，不使用第三方 Cookie；不使用 site key 以外任何敏感信息。

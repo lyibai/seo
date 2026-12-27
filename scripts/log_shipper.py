@@ -22,6 +22,10 @@ from datetime import datetime, timezone
 DEFAULT_ENDPOINT = "https://seo.lyb-world.com/api/collect/batch"
 SKIP_PATHS = ("/favicon.ico", "/robots.txt", "/.well-known/")
 PUBLIC_IP_FALLBACK = True
+# Server limits (backend/collector.py): 64 KB and 500 hits per batch. Stay a little below the byte limit.
+MAX_BATCH_BYTES = 60 * 1024
+MAX_BATCH_HITS = 500
+DEFAULT_BATCH = 200
 
 
 def log(msg):
@@ -85,7 +89,11 @@ def save_state(path, state):
 
 
 def read_new_lines(log_path, state, key=None):
-    """Return (lines, new_state_entry) reading from the stored offset."""
+    """Return (lines, new_state_entry) reading from the stored offset.
+
+    lines is a list of (text, end_offset); end_offset is where the next read starts once
+    that line is done, so progress can be saved in the middle of a backlog.
+    """
     key = key or log_path
     try:
         st = os.stat(log_path)
@@ -96,23 +104,16 @@ def read_new_lines(log_path, state, key=None):
     offset = int(entry.get("offset") or 0)
     if entry.get("inode") != inode or st.st_size < offset:
         offset = 0
-    if st.st_size == offset:
-        return [], {"inode": inode, "offset": offset}
     lines = []
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-        f.seek(offset)
-        while True:
-            pos = f.tell()
-            line = f.readline()
-            if not line:
-                break
-            if not line.endswith("\n"):
-                # partial line still being written: stop, retry next round
-                f.seek(pos)
-                break
-            lines.append(line.strip())
-        new_offset = f.tell()
-    return lines, {"inode": inode, "offset": new_offset}
+    if st.st_size > offset:
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    break  # partial line still being written: retry next round
+                offset += len(raw)
+                lines.append((raw.decode("utf-8", "replace").strip(), offset))
+    return lines, {"inode": inode, "offset": offset}
 
 
 def build_hit(line, token_map, default_token=""):
@@ -158,8 +159,23 @@ def _status(v):
         return 0
 
 
+def encode_hit(hit):
+    return json.dumps(hit, ensure_ascii=False).encode("utf-8", "replace")
+
+
+def next_batch(items, start, batch_size):
+    """End index of the batch that starts at `start`: at most batch_size hits and MAX_BATCH_BYTES."""
+    size, end = len(b'{"hits": []}'), start
+    while end < len(items) and end - start < batch_size:
+        size += len(encode_hit(items[end][0])) + 2
+        if size > MAX_BATCH_BYTES and end > start:
+            break
+        end += 1
+    return end
+
+
 def post_batch(endpoint, hits, timeout=20):
-    body = json.dumps({"hits": hits}, ensure_ascii=False).encode("utf-8")
+    body = b'{"hits": [' + b", ".join(encode_hit(h) for h in hits) + b"]}"
     req = urllib.request.Request(
         endpoint, data=body, method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "lyb-log-shipper/1.0"},
@@ -173,7 +189,7 @@ def post_batch(endpoint, hits, timeout=20):
         return False, str(e)[:120]
 
 
-def ship_once(log_path, map_path, state_path, endpoint, batch_size=200, dry_run=False):
+def ship_once(log_path, map_path, state_path, endpoint, batch_size=DEFAULT_BATCH, dry_run=False):
     try:
         with open(map_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -186,35 +202,40 @@ def ship_once(log_path, map_path, state_path, endpoint, batch_size=200, dry_run=
     lines, entry = read_new_lines(log_path, state)
     if not lines:
         return 0, 0
-    hits = []
-    for line in lines:
+    items = []  # (hit, offset just after its line)
+    for line, end in lines:
         h = build_hit(line, token_map, default_token)
         if h:
-            hits.append(h)
+            items.append((h, end))
     if dry_run:
-        print(json.dumps({"lines": len(lines), "hits": hits[:5]}, ensure_ascii=False, indent=2))
-        return len(lines), len(hits)
-    sent = 0
-    for i in range(0, len(hits), batch_size):
-        chunk = hits[i:i + batch_size]
-        ok, info = post_batch(endpoint, chunk)
-        if not ok:
+        print(json.dumps({"lines": len(lines), "hits": [h for h, _ in items[:5]]}, ensure_ascii=False, indent=2))
+        return len(lines), len(items)
+
+    def save(offset):
+        state[log_path] = {"inode": entry["inode"], "offset": offset}
+        save_state(state_path, state)
+
+    limit = max(1, min(batch_size, MAX_BATCH_HITS))
+    sent = pos = 0
+    while pos < len(items):
+        end = next_batch(items, pos, limit)
+        ok, info = post_batch(endpoint, [h for h, _ in items[pos:end]])
+        if ok:
+            sent += end - pos
+        elif info == 413 and end - pos > 1:
+            # a proxy or an older server allows less than we assume: never resend the same batch
+            limit = (end - pos) // 2
+            log("batch of %d refused as too large; trying %d" % (end - pos, limit))
+            continue
+        elif info == 413:
+            log("skipped one request that is too large on its own")
+        else:
             log("post failed (%s); will retry next round" % info)
-            # Persist only what was sent so far and rewind the rest
             break
-        sent += len(chunk)
-    if not hits:
-        state[log_path] = entry
-        save_state(state_path, state)
-        return len(lines), 0
-    if sent == len(hits):
-        state[log_path] = entry
-        save_state(state_path, state)
-    elif sent > 0:
-        # We advanced past all lines; to keep it simple, save partial progress:
-        # replaying duplicates is harmless thanks to idempotent pids.
-        state[log_path] = entry
-        save_state(state_path, state)
+        pos = end
+        save(items[pos - 1][1])  # what was accepted is done; the rest is read again next round
+    if pos == len(items):
+        save(entry["offset"])
     return len(lines), sent
 
 
@@ -225,7 +246,7 @@ def main():
     ap.add_argument("--state", default="/var/lib/seo-log-shipper/state.json")
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     ap.add_argument("--interval", type=float, default=2.0)
-    ap.add_argument("--batch-size", type=int, default=200)
+    ap.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, help="hits per request (max %d)" % MAX_BATCH_HITS)
     ap.add_argument("--once", action="store_true", help="process current lines once and exit")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
