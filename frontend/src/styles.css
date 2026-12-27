@@ -61,7 +61,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 20px; text-decoration: none; }
 .brand-mark {
   width: 34px; height: 34px; border-radius: 10px; flex: none;
-  background: linear-gradient(135deg, var(--primary), var(--accent));
+  background: linear-gradient(135deg, #2f6bff 0%, #1690f0 55%, #12b8a6 100%);
   display: grid; place-items: center; color: #fff;
   box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--primary) 70%, transparent);
 }

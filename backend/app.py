@@ -24,6 +24,9 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/x-icon", ".ico")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import ai as ai_module  # noqa: E402

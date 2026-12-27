@@ -1555,3 +1555,30 @@ class CookieNoticeTests(ApiTests):
         self.assertIn("seo_session", d["text"])
         st, d = self.request("PUT", "/api/settings/cookie-notice", {"text": "x" * 501})
         self.assertEqual(st, 400)
+
+
+class IconTests(ApiTests):
+    """Favicon / app icons / manifest are served with the right types."""
+    test_full_flow = None
+    test_static_spa_and_security_headers = None
+
+    def test_icons_served(self):
+        static = os.path.join(BACKEND, "static")
+        if not os.path.isfile(os.path.join(static, "favicon.ico")):
+            self.skipTest("frontend not built")
+        for path, ctype in (("/favicon.ico", "image/"), ("/favicon.svg", "image/svg+xml"),
+                            ("/favicon-32.png", "image/png"), ("/apple-touch-icon.png", "image/png"),
+                            ("/icon-192.png", "image/png"), ("/icon-512.png", "image/png"),
+                            ("/icon-maskable-512.png", "image/png"),
+                            ("/manifest.webmanifest", "application/manifest+json")):
+            req = urllib.request.Request(self.base + path)
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200, path)
+                self.assertTrue(resp.headers.get("Content-Type", "").startswith(ctype), path)
+        with urllib.request.urlopen(self.base + "/manifest.webmanifest") as resp:
+            m = json.loads(resp.read().decode())
+        self.assertTrue(any(i.get("purpose") == "maskable" for i in m["icons"]))
+        with urllib.request.urlopen(self.base + "/login") as resp:
+            html = resp.read().decode()
+        for needle in ('href="/favicon.ico"', 'href="/favicon.svg"', 'rel="apple-touch-icon"', 'rel="manifest"'):
+            self.assertIn(needle, html)
