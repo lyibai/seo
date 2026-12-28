@@ -98,7 +98,7 @@
 | POST | `/api/auth/mfa/disable` | `{"code"}`，关闭 TOTP（需当前动态码或恢复码） |
 | POST | `/api/auth/mfa/recovery` | `{"code"}`，重新生成恢复码 |
 | POST | `/api/auth/password` | `{"current_password","new_password"}`；至少 8 位且不能纯数字/纯字母 |
-| GET | `/api/auth/passkeys` | 当前账号的通行密钥列表 `{passkeys:[{id,name,alg,transports,created_at,last_used_at}]}` |
+| GET | `/api/auth/passkeys` | 当前账号的通行密钥列表 `{passkeys:[{id,credential_id,name,provider,aaguid,alg,transports,created_at,last_used_at}], rp_id, user_handle}`；`provider` 由 AAGUID 识别（iCloud 钥匙串、Google 密码管理器、Windows Hello、1Password 等），`rp_id`/`user_handle` 供浏览器用 WebAuthn Signal API 同步设备上的通行密钥 |
 | POST | `/api/auth/passkeys/register/options` | 生成 WebAuthn 注册参数（challenge、rp、user、excludeCredentials） |
 | POST | `/api/auth/passkeys/register` | `{"credential","name"}`，校验并保存 ES256/RS256 通行密钥 |
 | DELETE | `/api/auth/passkeys/{id}` | 移除通行密钥 |
@@ -122,6 +122,8 @@
 - **客户端 IP**：只有直连来源是本机/内网反向代理时才采信 `X-Real-IP` / `X-Forwarded-For`（取最后一跳）；`CF-Connecting-IP` / `True-Client-IP` 仅在设置 `SEO_TRUST_CDN_HEADERS=1`（站点经 Cloudflare 等 CDN 回源）时采信，防止伪造请求头绕过按 IP 限流、污染审计和访客 IP。
 
 通行密钥（Passkey / WebAuthn）基于纯标准库实现（`backend/webauthn.py`）：CBOR 解析、COSE 公钥解析、ES256（P-256 ECDSA）与 RS256 验签、一次性 challenge（5 分钟过期）。注册/登录均校验 `clientDataJSON` 的类型、challenge、origin 与 `rpIdHash`，断言校验签名并检查签名计数器；仅支持 `webauthn.create` / `webauthn.get`，不信任证明链（attestation 仅用于自证）。RP ID 默认取请求 Host（可用 `SEO_RP_ID`、`SEO_ORIGIN` 覆盖）。
+
+设备与服务器保持一致：设置页每次加载通行密钥列表后调用 `PublicKeyCredential.signalAllAcceptedCredentials`，登录时服务器返回 `unknown_passkey` 或注册在服务器端失败时调用 `signalUnknownCredential`，让 iCloud 钥匙串 / Google 密码管理器等删除已不在系统中的"孤儿"通行密钥（浏览器不支持时自动跳过）。
 
 ## 登录页 Cookie 声明
 

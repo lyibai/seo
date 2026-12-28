@@ -465,10 +465,23 @@ def _rp_context(ctx):
 @route("GET", r"/api/auth/passkeys")
 def api_passkeys_list(ctx):
     rows = ctx["conn"].execute(
-        "SELECT id, name, alg, transports, created_at, last_used_at FROM passkeys WHERE user_id=? ORDER BY id",
+        "SELECT id, credential_id, name, alg, transports, aaguid, created_at, last_used_at "
+        "FROM passkeys WHERE user_id=? ORDER BY id",
         (ctx["user"]["id"],),
     ).fetchall()
-    return {"passkeys": [dict(r) for r in rows]}
+    _, rp_id = _rp_context(ctx)
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["provider"] = webauthn.provider_name(d.get("aaguid"))
+        items.append(d)
+    # rp_id / user_handle / credential ids let the browser sync the device's
+    # passkey list with the server (WebAuthn Signal API) and drop stale ones.
+    return {"passkeys": items, "rp_id": rp_id, "user_handle": _user_handle(ctx["user"]["id"])}
+
+
+def _user_handle(user_id):
+    return base64.urlsafe_b64encode(str(user_id).encode("utf-8")).decode("ascii").rstrip("=")
 
 
 @route("POST", r"/api/auth/passkeys/register/options")
@@ -491,7 +504,7 @@ def api_passkey_register_options(ctx):
         "challenge": challenge,
         "rp": {"id": rp_id, "name": "Lyb Analytics"},
         "user": {
-            "id": base64.urlsafe_b64encode(str(user["id"]).encode("utf-8")).decode("ascii").rstrip("="),
+            "id": _user_handle(user["id"]),
             "name": user["username"],
             "displayName": user["username"],
         },
@@ -528,22 +541,25 @@ def api_passkey_register(ctx):
         "SELECT id FROM passkeys WHERE credential_id=?", (data["credential_id"],)
     ).fetchone()
     if exists:
-        raise ApiError(409, "该通行密钥已经添加过", "passkey_exists")
+        raise ApiError(409, "这个通行密钥已经登记过了，可以直接使用", "passkey_exists")
     now = now_ts()
+    provider = webauthn.provider_name(data["aaguid"])
     name = clean_text(body.get("name"), 60) or "通行密钥"
+    if provider and not body.get("custom_name"):
+        name = f"{provider} · {time.strftime('%Y-%m-%d', time.localtime(now))}"
     cur = conn.execute(
-        """INSERT INTO passkeys(user_id, credential_id, public_key, alg, sign_count, name, transports, created_at)
-           VALUES(?,?,?,?,?,?,?,?)""",
+        """INSERT INTO passkeys(user_id, credential_id, public_key, alg, sign_count, name, transports, created_at, aaguid)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
         (ctx["user"]["id"], data["credential_id"], data["public_key"], data["alg"],
-         data["sign_count"], name, data["transports"], now),
+         data["sign_count"], name, data["transports"], now, data["aaguid"]),
     )
     conn.commit()
     audit(conn, "passkey_added", ctx["user"]["username"], name)
     conn.commit()
     return {
         "ok": True,
-        "passkey": {"id": cur.lastrowid, "name": name, "alg": data["alg"],
-                    "created_at": now, "last_used_at": 0},
+        "passkey": {"id": cur.lastrowid, "name": name, "alg": data["alg"], "provider": provider,
+                    "credential_id": data["credential_id"], "created_at": now, "last_used_at": 0},
     }
 
 

@@ -91,7 +91,8 @@
               <div v-if="passkeys.length" class="pk-list">
                 <div v-for="pk in passkeys" :key="pk.id" class="pk-item">
                   <div class="pk-info">
-                    <div class="pk-name"><Icon name="key" :size="15" /> {{ pk.name }}</div>
+                    <div class="pk-name"><Icon name="key" :size="15" /> {{ pk.name }}
+                      <span v-if="pk.provider && !pk.name.startsWith(pk.provider)" class="tag">{{ pk.provider }}</span></div>
                     <div class="pk-meta text-sm muted">
                       添加于 {{ fmtDateTime(pk.created_at) }} ·
                       {{ pk.last_used_at ? `最近使用 ${fmtDateTime(pk.last_used_at)}` : '尚未使用' }}
@@ -101,6 +102,7 @@
                 </div>
               </div>
               <div v-else class="mfa-step">尚未添加通行密钥。</div>
+              <div class="text-sm muted">保存在 iCloud 钥匙串、Google 密码管理器等处的通行密钥会自动同步到同一账号的其它设备，那些设备上无需再次添加。</div>
               <div v-if="pkError" class="login-error" style="margin: 0">{{ pkError }}</div>
               <div class="flex gap-8">
                 <MButton type="primary" :loading="pkBusy" label="添加通行密钥" @click="addPasskey" />
@@ -337,7 +339,7 @@ import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { logoutLocal, state } from '../store'
 import { fmtDateTime, geoLabel } from '../utils'
-import { passkeySupported, registerPasskey } from '../webauthn'
+import { passkeySupported, registerPasskey, syncAcceptedPasskeys } from '../webauthn'
 import qrcode from 'qrcode-generator'
 
 const router = useRouter()
@@ -531,6 +533,9 @@ async function loadPasskeys() {
   try {
     const d = await api.get('/api/auth/passkeys')
     passkeys.value = d.passkeys || []
+    // Only after a successful load: the server list is authoritative, so the
+    // device can drop passkeys that were removed here or never got registered.
+    syncAcceptedPasskeys(d.rp_id, d.user_handle, passkeys.value.map((p) => p.credential_id))
   } catch (e) {
     // ignore
   }
@@ -542,8 +547,8 @@ async function addPasskey() {
   try {
     const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '设备'
     const name = `${platform} · ${new Date().toLocaleDateString('zh-CN')}`
-    await registerPasskey(name)
-    message.success('通行密钥已添加')
+    const d = await registerPasskey(name)
+    message.success(d && d.passkey && d.passkey.provider ? `通行密钥已添加（${d.passkey.provider}）` : '通行密钥已添加')
     await loadPasskeys()
     await loadSecurity()
   } catch (e) {

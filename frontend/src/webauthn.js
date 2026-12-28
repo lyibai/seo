@@ -35,18 +35,60 @@ function serializeAssertion(cred) {
 function credentialError(e, fallback) {
   const name = e && e.name
   if (name === 'NotAllowedError') return new Error('操作已取消、超时，或当前设备没有可用的通行密钥')
-  if (name === 'InvalidStateError') return new Error('该设备上已存在此通行密钥，无需重复添加')
+  if (name === 'InvalidStateError') {
+    return new Error('这台设备上已有登记过的通行密钥（可能是 iCloud 钥匙串、Google 密码管理器等同步过来的），无需重复添加，可直接用它登录和验证。如需在别的设备添加，请到那台设备上操作。')
+  }
   if (name === 'SecurityError') return new Error('当前页面环境不支持通行密钥（需要 HTTPS）')
   if (name === 'NotSupportedError') return new Error('当前浏览器或设备不支持通行密钥')
   if (name === 'AbortError') return new Error('操作已取消')
   return new Error((e && e.message) || fallback)
 }
 
+const KNOWN_TRANSPORTS = ['usb', 'nfc', 'ble', 'internal', 'hybrid', 'smart-card']
+
+// WebAuthn expects transports as an array of strings, e.g. ["internal", "hybrid"].
 function normalizeTransports(list) {
-  return (list || []).reduce((acc, item) => {
-    acc[item] = true
-    return acc
-  }, {})
+  const arr = Array.isArray(list) ? list : String(list || '').split(',')
+  return arr.map((t) => String(t).trim()).filter((t) => KNOWN_TRANSPORTS.includes(t))
+}
+
+function descriptors(list) {
+  return (list || []).map((c) => {
+    const d = { type: c.type || 'public-key', id: b64urlToBuf(c.id) }
+    const t = normalizeTransports(c.transports)
+    if (t.length) d.transports = t
+    return d
+  })
+}
+
+// ---- WebAuthn Signal API: keep the device's passkey list in step with the server.
+// Supported by recent Chrome / Edge (and rolling out elsewhere); silently skipped otherwise.
+
+/** Tell the device/password manager that a passkey is unknown to the server, so it is removed. */
+export async function signalUnknownPasskey(rpId, credentialId) {
+  try {
+    if (rpId && credentialId && window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === 'function') {
+      await PublicKeyCredential.signalUnknownCredential({ rpId, credentialId })
+      return true
+    }
+  } catch (e) {
+    // best effort only
+  }
+  return false
+}
+
+/** Tell the device which passkeys of this account the server still accepts; others are hidden/removed. */
+export async function syncAcceptedPasskeys(rpId, userId, credentialIds) {
+  try {
+    if (rpId && userId && Array.isArray(credentialIds) && window.PublicKeyCredential &&
+        typeof PublicKeyCredential.signalAllAcceptedCredentials === 'function') {
+      await PublicKeyCredential.signalAllAcceptedCredentials({ rpId, userId, allAcceptedCredentialIds: credentialIds })
+      return true
+    }
+  } catch (e) {
+    // best effort only
+  }
+  return false
 }
 
 export function passkeySupported() {
@@ -64,11 +106,7 @@ export async function registerPasskey(name) {
     timeout: opt.timeout || 60000,
     attestation: opt.attestation || 'none',
     authenticatorSelection: opt.authenticatorSelection || { residentKey: 'required', userVerification: 'preferred' },
-    excludeCredentials: (opt.excludeCredentials || []).map((c) => ({
-      ...c,
-      id: b64urlToBuf(c.id),
-      transports: c.transports ? normalizeTransports(c.transports) : undefined,
-    })),
+    excludeCredentials: descriptors(opt.excludeCredentials),
   }
   let cred
   try {
@@ -88,7 +126,14 @@ export async function registerPasskey(name) {
       transports: typeof r.getTransports === 'function' ? r.getTransports() : [],
     },
   }
-  return api.post('/api/auth/passkeys/register', { credential, name: name || '通行密钥' })
+  try {
+    return await api.post('/api/auth/passkeys/register', { credential, name: name || '通行密钥' })
+  } catch (e) {
+    // The device already stored the new passkey but the server did not accept it:
+    // remove it again so it does not linger as an "already exists" ghost.
+    if (e && e.code !== 'passkey_exists') await signalUnknownPasskey(opt.rp && opt.rp.id, cred.id)
+    throw e
+  }
 }
 
 async function getAssertion(optionsPath, verifyPath) {
@@ -99,11 +144,7 @@ async function getAssertion(optionsPath, verifyPath) {
     rpId: opt.rpId,
     timeout: opt.timeout || 60000,
     userVerification: opt.userVerification || 'preferred',
-    allowCredentials: (opt.allowCredentials || []).map((c) => ({
-      ...c,
-      id: b64urlToBuf(c.id),
-      transports: c.transports ? normalizeTransports(c.transports) : undefined,
-    })),
+    allowCredentials: descriptors(opt.allowCredentials),
   }
   let cred
   try {
@@ -112,7 +153,14 @@ async function getAssertion(optionsPath, verifyPath) {
     throw credentialError(e, '通行密钥验证失败')
   }
   if (!cred) throw new Error('未获取到通行密钥')
-  return api.post(verifyPath, { credential: serializeAssertion(cred) })
+  try {
+    return await api.post(verifyPath, { credential: serializeAssertion(cred) })
+  } catch (e) {
+    if (e && e.code === 'unknown_passkey' && await signalUnknownPasskey(opt.rpId, cred.id)) {
+      e.message = '这个通行密钥已不在系统中（可能已被移除），已通知设备删除它。请先用密码登录，再到「设置」重新添加。'
+    }
+    throw e
+  }
 }
 
 export function passkeyLogin() {
@@ -134,11 +182,7 @@ export async function confirmWithPasskey(token) {
     rpId: pk.rpId,
     timeout: pk.timeout || 60000,
     userVerification: pk.userVerification || 'preferred',
-    allowCredentials: (pk.allowCredentials || []).map((c) => ({
-      ...c,
-      id: b64urlToBuf(c.id),
-      transports: c.transports ? normalizeTransports(c.transports) : undefined,
-    })),
+    allowCredentials: descriptors(pk.allowCredentials),
   }
   let cred
   try {

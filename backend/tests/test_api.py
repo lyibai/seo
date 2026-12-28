@@ -699,9 +699,10 @@ def _b64u(raw):
 class FakeAuthenticator:
     """Minimal ES256 (P-256) software authenticator for WebAuthn flow tests."""
 
-    def __init__(self, cred_id=b"test-passkey-credential-01"):
+    def __init__(self, cred_id=b"test-passkey-credential-01", aaguid=b"\x00" * 16):
         self.d = 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF
         self.cred_id = cred_id
+        self.aaguid = aaguid
         self.counter = 0
         self.origin = ""
         self.rp_id = ""
@@ -728,7 +729,7 @@ class FakeAuthenticator:
         }).encode("utf-8")
         cose = self.cose_key()
         auth_data = (hashlib.sha256(rp_id.encode()).digest() + bytes([0x41]) + struct.pack(">I", 0)
-                     + b"\x00" * 16 + struct.pack(">H", len(self.cred_id)) + self.cred_id + cose)
+                     + self.aaguid + struct.pack(">H", len(self.cred_id)) + self.cred_id + cose)
         att = _cbor({"fmt": "none", "attStmt": {}, "authData": auth_data})
         return {
             "id": _b64u(self.cred_id),
@@ -819,6 +820,36 @@ class PasskeyTests(unittest.TestCase):
         sig = authn.sign(msg)
         self.assertTrue(webauthn.verify_signature(_b64u(cose), -7, msg, sig))
         self.assertFalse(webauthn.verify_signature(_b64u(cose), -7, b"tampered", sig))
+
+    def test_passkey_provider_label_and_sync_list(self):
+        """AAGUID names the provider; the list carries what the browser needs to sync."""
+        _, op = CookieJar(), urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        st, _ = self.request("POST", "/api/auth/login", {"username": "admin", "password": "AdminPass123"}, opener=op)
+        if st != 200:
+            self.skipTest("admin requires MFA in this test order")
+        icloud = bytes.fromhex("fbfc3007154e4ecc8c0b6e020557d7bd")
+        authn = FakeAuthenticator(cred_id=b"icloud-passkey-credential", aaguid=icloud)
+        st, opt = self.request("POST", "/api/auth/passkeys/register/options", {}, opener=op)
+        cred = authn.registration(opt["challenge"], self.base, "127.0.0.1")
+        st, d = self.request("POST", "/api/auth/passkeys/register", {"credential": cred, "name": "Linux · x"},
+                             opener=op)
+        self.assertEqual(st, 200)
+        self.assertEqual(d["passkey"]["provider"], "iCloud 钥匙串")
+        self.assertTrue(d["passkey"]["name"].startswith("iCloud 钥匙串"))
+        st, d = self.request("GET", "/api/auth/passkeys", opener=op)
+        item = [p for p in d["passkeys"] if p["credential_id"] == _b64u(b"icloud-passkey-credential")][0]
+        self.assertEqual(item["provider"], "iCloud 钥匙串")
+        self.assertEqual(item["aaguid"], "fbfc3007-154e-4ecc-8c0b-6e020557d7bd")
+        self.assertEqual(d["rp_id"], "127.0.0.1")
+        self.assertEqual(d["user_handle"], _b64u(b"1"))
+        # exclude list sends transports as an array of strings
+        st, opt = self.request("POST", "/api/auth/passkeys/register/options", {}, opener=op)
+        ex = [c for c in opt["excludeCredentials"] if c["id"] == item["credential_id"]][0]
+        self.assertEqual(ex["transports"], ["internal"])
+        # unknown / zero AAGUID keeps the client-supplied name
+        self.assertEqual(webauthn.provider_name(webauthn.format_aaguid(b"\x00" * 16)), "")
+        st, _ = self.request("DELETE", f"/api/auth/passkeys/{item['id']}", opener=op)
+        self.assertEqual(st, 200)
 
     def test_passkey_register_login_and_mfa(self):
         st, d = self.request("POST", "/api/auth/login", {"username": "admin", "password": "AdminPass123"})

@@ -329,6 +329,7 @@ def parse_auth_data(raw):
         "sign_count": struct.unpack(">I", raw[33:37])[0],
         "credential_id": None,
         "cose_key": None,
+        "aaguid": b"",
     }
     if raw[32] & 0x40:
         if len(raw) < 37 + 16 + 2:
@@ -338,6 +339,7 @@ def parse_auth_data(raw):
         pos += 2
         if len(raw) < pos + cred_len:
             raise ValueError("credentialId 长度不正确")
+        info["aaguid"] = raw[37:53]
         info["credential_id"] = raw[pos:pos + cred_len]
         pos += cred_len
         _, end = _cbor_decode(raw, pos)
@@ -410,7 +412,42 @@ def verify_registration(credential, expected_origin, expected_rp_id, expected_ch
         "alg": key["alg"],
         "sign_count": auth["sign_count"],
         "transports": transports,
+        "aaguid": format_aaguid(auth.get("aaguid") or b""),
     }
+
+
+# Well-known passkey providers by AAGUID (community list
+# passkey-authenticator-aaguids). Used only to label a passkey so the user can
+# tell where it lives; unknown or all-zero AAGUIDs fall back to the device name.
+PROVIDERS = {
+    "fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "iCloud 钥匙串",
+    "dd4ec289-e01d-41c9-bb89-70fa845d4bf2": "iCloud 钥匙串（受管理）",
+    "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4": "Google 密码管理器",
+    "adce0002-35bc-c60a-648b-0b25f1f05503": "Chrome（Mac）",
+    "08987058-cadc-4b81-b6e1-30de50dcbe96": "Windows Hello",
+    "9ddd1817-af5a-4672-a2b9-3e3dd95000a9": "Windows Hello",
+    "6028b017-b1d4-4c02-b4b3-afcdafc96bb2": "Windows Hello",
+    "bada5566-a7aa-401f-bd96-45619a55120d": "1Password",
+    "d548826e-79b4-db40-a3d8-11116f7e8349": "Bitwarden",
+    "531126d6-e717-415c-9320-3d9aa6981239": "Dashlane",
+    "b84e4048-15dc-4dd0-8640-f4f60813c8af": "NordPass",
+    "0ea242b4-43c4-4a1b-8b17-dd6d0b6baec6": "Keeper",
+    "53414d53-554e-4700-0000-000000000000": "Samsung Pass",
+    "cb69481e-8ff7-4039-93ec-0a2729a154a8": "YubiKey 5",
+    "ee882879-721c-4913-9775-3dfcce97072a": "YubiKey 5",
+    "fa2b99dc-9e39-4257-8f92-4a30d23c4118": "YubiKey 5（NFC）",
+}
+
+
+def format_aaguid(raw):
+    if not raw or len(raw) != 16 or not any(raw):
+        return ""
+    h = raw.hex()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+def provider_name(aaguid):
+    return PROVIDERS.get((aaguid or "").lower(), "")
 
 
 def verify_assertion(credential, expected_origin, expected_rp_id, passkey, expected_challenge=None,
