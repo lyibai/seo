@@ -1,0 +1,4 @@
+# 维护者分支，一行一个：<维护者代号> <分支名>
+# 检查脚本会确认"别人的分支"没有比 main 多出的提交。
+A claude/determined-albattani-jyutxx
+B ai-b/maint
